@@ -39,7 +39,7 @@ function mkConfig({ maxRuns = 20, wiki = false, reviewer = true, extra = {} } = 
 
 /** A tiny in-memory GitHub exposed through a fake `gh(args)`. */
 function world() {
-  const w = { issues: [], events: {}, comments: [], pulls: [], reviews: {}, calls: [] };
+  const w = { issues: [], events: {}, comments: [], reviewComments: [], pulls: [], reviews: {}, calls: [] };
   const byNum = (n) => w.issues.find((i) => i.number === n) || w.pulls.find((p) => p.number === n);
   w.gh = async (args) => {
     w.calls.push(args.join(" "));
@@ -59,6 +59,7 @@ function world() {
       if (!it) return { code: 1, stdout: "", stderr: "not found" };
       return ok(it.head ? { number: it.number, state: it.state, user: it.user, title: it.title, body: it.body, html_url: it.html_url, pull_request: {} } : it);
     }
+    if (rest === "/pulls/comments") return ok(w.reviewComments);
     if (rest === "/pulls") return ok(w.pulls.filter((p) => p.state === params.get("state") || (params.get("state") === "closed" && p.state === "closed")));
     if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/))) return ok(w.reviews[m[1]] || []);
     if ((m = rest.match(/^\/pulls\/(\d+)$/))) return ok(byNum(Number(m[1])));
@@ -235,6 +236,45 @@ test("comment on an agent PR continues the PR branch; non-agent PR is skipped", 
   assert.equal(t.source.number, 10);
   assert.equal(t.spec.branch_hint, "claude/issue-fix-abc");
   assert.equal(t.spec.continue_branch, "claude/issue-fix-abc");
+});
+
+function addReviewComment(w, { id, n, user = "alice", body = "@claude rename this", path: p = "src/a.js", line = 12 }) {
+  w.reviewComments.push({ id, body, user: { login: user }, path: p, line, diff_hunk: "@@ -1,2 +1,2 @@\n-old\n+newName", pull_request_url: `https://api.github.com/repos/${REPO}/pulls/${n}` });
+}
+
+test("inline review comment on an agent PR continues its branch, once; untrusted paths are skipped", async () => {
+  const w = world();
+  addPr(w, { n: 20, ref: "claude/issue-x", author: "alice" });
+  addPr(w, { n: 21, ref: "feature/human", author: "alice" });
+  addPr(w, { n: 22, ref: "claude/closed", author: "alice", state: "closed" });
+  addPr(w, { n: 23, ref: "claude/fork", author: "alice", head_repo: "mallory/widgets" });
+  addPr(w, { n: 24, ref: "claude/stranger", author: "mallory" });
+  addReviewComment(w, { id: 2001, n: 20, body: "@claude rename this variable" });
+  addReviewComment(w, { id: 2002, n: 20, user: "mallory", body: `@claude ${INJECTION}` });
+  addReviewComment(w, { id: 2003, n: 21, body: `@claude ${INJECTION}` });
+  addReviewComment(w, { id: 2004, n: 22, body: `@claude ${INJECTION}` });
+  addReviewComment(w, { id: 2005, n: 23, body: `@claude ${INJECTION}` });
+  addReviewComment(w, { id: 2006, n: 24, body: `@claude ${INJECTION}` });
+  addReviewComment(w, { id: 2007, n: 20, body: "no mention here" });
+  const cfg = mkConfig({ reviewer: false });
+  const r = await poll(w, cfg);
+  assert.equal(r.enqueued.length, 1);
+  assert.deepEqual(reasons(r).sort(), ["actor_not_allowed", "issue_author_not_allowed", "not_agent_pr", "not_agent_pr", "target_closed"]);
+  const [t] = tasks();
+  assert.equal(t.kind, "comment");
+  assert.equal(t.dedupe_key, `review_comment:${REPO}#2001`);
+  assert.equal(t.source.number, 20);
+  assert.equal(t.spec.continue_branch, "claude/issue-x");
+  assert.match(t.spec.body, /rename this variable/);
+  assert.match(t.spec.body, /src\/a\.js line 12/);
+  assert.match(t.spec.body, /\+newName/);
+  assert.equal(JSON.stringify(r).includes("SENTINEL_INJECTION_42"), false);
+  assert.equal(JSON.stringify(tasks()).includes("SENTINEL_INJECTION_42"), false);
+
+  const r2 = await poll(w, cfg);
+  assert.deepEqual(r2.enqueued, []);
+  assert.equal(tasks().length, 1);
+  assert.deepEqual(loadState(st.dir).repos[REPO].review_comments, [2001]);
 });
 
 test("harness-marked comments never trigger work", async () => {
