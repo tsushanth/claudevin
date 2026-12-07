@@ -34,7 +34,7 @@ before(() => {
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 function run(args, extraEnv = {}) {
-  const env = { ...process.env, CLAUDEVIN_STATE: stateDir, CLAUDEVIN_CONFIG: cfgFile, NO_COLOR: "1", ...extraEnv };
+  const env = { ...process.env, CLAUDEVIN_STATE: stateDir, CLAUDEVIN_CONFIG: cfgFile, NO_COLOR: "1", CLAUDEVIN_RESOURCES: "off", ...extraEnv };
   const r = spawnSync(process.execPath, [BIN, ...args], { env, encoding: "utf8" });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }

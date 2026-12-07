@@ -33,7 +33,8 @@ commands:
                                  bootstrap a new private repo from a spec, then plan it
   install | uninstall | print-launchd
                                  manage the macOS launchd jobs
-  status                         queue, runs today, quota pause, recent events
+  status                         queue, runs today, quota pause, resources, recent events
+  resources                      show what the factory needs (GitHub budget, disk, memory, phone) and what is missing
   help                           show this text
 
 exit codes: 0 ok, 1 error, 2 usage`;
@@ -461,6 +462,26 @@ async function cmdLaunchd(cmd, args, io) {
   return io.spawn(file, [flag]);
 }
 
+/** State of every resource as plain text. Never fails: a broken check is reported as a line, exit code stays 0. */
+async function cmdResources(args, io) {
+  parseArgs(args, {});
+  const mod = await loadModule("lib/resources.mjs", io);
+  const cfgMod = await loadModule("lib/config.mjs", io);
+  let config = null;
+  try {
+    config = cfgMod.loadConfig();
+  } catch (err) {
+    io.out(`(config not loaded: ${String(err?.message ?? err).split("\n")[0]}; using defaults)`);
+  }
+  const need = config?.resources?.require_before_claim ?? mod.DEFAULT_REQUIRE_BEFORE_CLAIM;
+  for (const r of await mod.describeResources({ config, ...(io.resourceDeps || {}) })) {
+    const gate = need.includes(r.name) ? " [required before claiming a task]" : "";
+    io.out(`${r.name.padEnd(7)} ${r.state === "ok" ? "ok     " : "missing"}  ${r.detail}${gate}`);
+    if (!r.ok) io.out(`        retry: ${Number.isFinite(r.retry_after_s) ? `look again in ${Math.max(1, Math.ceil(r.retry_after_s / 60))} min` : "no estimate"}${r.reason ? ` (${r.reason})` : ""}`);
+  }
+  return 0;
+}
+
 async function cmdStatus(args, io) {
   parseArgs(args, {});
   const queue = await loadModule("lib/queue.mjs", io);
@@ -482,6 +503,22 @@ async function cmdStatus(args, io) {
 
   const q = await guard.quotaPaused();
   io.out(q.paused ? `quota pause: until ${q.until}` : "quota pause: none");
+
+  try {
+    const res = await loadModule("lib/resources.mjs", io);
+    let config = null;
+    try {
+      config = cfgMod.loadConfig();
+    } catch {
+      /* defaults */
+    }
+    const need = config?.resources?.require_before_claim ?? res.DEFAULT_REQUIRE_BEFORE_CLAIM;
+    const check = await res.checkAll(need, config?.resources || {}, io.resourceDeps || {});
+    const missing = check.results.filter((r) => !r.ok);
+    io.out(missing.length ? `resources: waiting for ${missing.map(res.waitingText).join("; ")}` : "resources: ok");
+  } catch (err) {
+    io.out(`resources: unknown (${String(err?.message ?? err).split("\n")[0]})`);
+  }
 
   const events = (await ledger.readEvents({})).slice(-5);
   io.out("last events:");
@@ -537,6 +574,8 @@ export async function main(argv, overrides = {}) {
         return await cmdLaunchd(cmd, rest, io);
       case "status":
         return await cmdStatus(rest, io);
+      case "resources":
+        return await cmdResources(rest, io);
       default:
         io.err(`unknown command: ${cmd}\n\n${USAGE}`);
         return 2;

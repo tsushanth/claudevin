@@ -124,6 +124,7 @@ Other commands: `poll`, `queue`, `report --out report.html`, `pause <hours>`, `r
 - **The harness pushes, not the model.** The model has no GitHub token and a scrubbed environment (no `GH_TOKEN`, no `ANTHROPIC_*`, no provider keys).
 - **Gates before any push.** `deny_paths` (workflows, env files and keys by default), secret pattern scan on added lines, diff size cap.
 - **Limits.** Daily run cap, concurrency cap, per-run turn cap and timeout, quota pause when the model reports a usage limit, a circuit breaker on reverts.
+- **Steps check their resources first.** Before a task is claimed or a model run starts, the worker checks the GitHub API budget and free disk; device tests also need the attached phone to be free. If something is missing the task waits and the factory carries on. See [docs/RESOURCES.md](docs/RESOURCES.md).
 - **A human can be in the loop.** Merges, deploys and releases can require your `/approve`, and edits to the factory's own rules always do. See [docs/OVERSIGHT.md](docs/OVERSIGHT.md).
 - **It cannot loosen its own rules.** The learn loop may reweight what it proposes; changes to guardrails, allowlists, autonomy or config are only ever written as proposals for a human.
 

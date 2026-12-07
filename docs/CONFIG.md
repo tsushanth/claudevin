@@ -25,6 +25,7 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | `limits` | see below | Global caps. |
 | `repos` | `{}` | Map of `"owner/name"` to repo settings. |
 | `oversight` | see [OVERSIGHT.md](OVERSIGHT.md) | When a human must approve, and how they are informed: `mode` (`info_only`, `approve_key_actions` default, `approve_all`), `approvers` (default `[owner_login]`), `key_actions`, `approval_timeout_hours` (72), `on_timeout` (`skip` or `ask_again`), `inform_each_action` (true), `digest` (`every_hours` 24, `command`, `also_comment`, `issue_repo`). |
+| `resources` | see [RESOURCES.md](RESOURCES.md) | Preflight checks: `github.min_remaining` (300), `disk.min_free_gb` (2) and `disk.path`, `memory.min_free_percent` (15), `device.serial`, `device.lock_file` (`/tmp/pixel-device.lock`), `device.max_claim_minutes` (45), `require_before_claim` (`["github", "disk"]`). Unknown keys are rejected. |
 
 ### limits
 
@@ -46,6 +47,7 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | `allowed_actors` | `[owner_login]` | Logins whose issues, labels and comments are acted on. Must not be empty. See [SECURITY.md](SECURITY.md). |
 | `setup_commands` | `[]` | Commands run in the worktree before Claude, each as an argv array (no shell), for example `[["npm", "ci"]]`. |
 | `test_commands` | `[]` | Commands run after Claude. Output tail goes in the PR body. A failing test still opens a draft PR, marked "tests failing". |
+| `device_test_commands` | `[]` | Commands run after `test_commands`, only if those did not fail, on the attached Android phone (`ANDROID_SERIAL` is set) and only when the phone is free; otherwise skipped and the PR gets the label `needs-device-check`. Argv arrays, no shell. See [RESOURCES.md](RESOURCES.md). |
 | `allowed_bash` | `[]` | Bash command prefixes the model may run. Keep it narrow. |
 | `deny_paths` | built-in defaults plus yours | Globs (`**`, `*`, trailing `/` for a directory). A change touching one is rejected. Defaults: `.github/`, `**/.env*`, `**/*.pem`, `**/*.key`, `**/id_rsa*`. |
 | `max_diff_lines` | 150 | Added plus removed lines allowed. Larger diffs are rejected. |

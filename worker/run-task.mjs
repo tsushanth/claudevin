@@ -12,9 +12,15 @@ import * as queueLib from "../lib/queue.mjs";
 import { defaultAllowedTools, defaultDisallowedTools } from "./claude-runner.mjs";
 import { runLLM } from "../llm/index.mjs";
 import { buildSettings, writeSettings } from "./sandbox-settings.mjs";
+import { checkResource as realCheckResource, withDevice as realWithDevice, classifyTransient } from "../lib/resources.mjs";
 import { resolveOversight, requiresApproval, inform, AWAITING_LABEL } from "../factory/oversight.mjs";
 
 const MAX_QUOTA_ATTEMPTS = 3;
+/** A task that hits a rate limit, a 5xx or a network error goes back to the queue at most this many times in all. */
+export const MAX_DEFER_ATTEMPTS = 5;
+/** Seconds to wait before a deferred task may be claimed again, by attempt number (0 based). */
+const DEFER_BACKOFF_S = [300, 600, 1200, 2400, 3600];
+export const DEVICE_LABEL = "needs-device-check";
 /** Every comment the harness posts starts with this line so the router never reacts to it. */
 // One lock per repo, in this process: tasks for the same repo take turns on the shared bare cache.
 const repoLocks = new Map();
@@ -115,6 +121,8 @@ export async function resolveDeps(deps = {}) {
   d.runClaude ??= (opts, cd) => runLLM(opts, { ...cd, run: d.run, claudeBin: d.claudeBin, config: d.config });
   d.remoteUrl ??= (repo) => `https://github.com/${repo}.git`;
   d.config ??= loadConfig();
+  d.checkResource ??= realCheckResource;
+  d.withDevice ??= realWithDevice;
   d.paths ??= ensureDirs();
   d.knowledge ??= await defaultKnowledge();
   return d;
@@ -142,13 +150,14 @@ function addedLines(diff) {
     .join("\n");
 }
 
-function buildPrBody({ task, run, stat, tests, d }) {
+function buildPrBody({ task, run, stat, tests, device = { status: "none" }, d }) {
   const lines = [];
   lines.push("<!-- claudevin:pr -->");
   // Machine-readable test result for the release policy. It must stay above the first "## " heading,
   // because the policy trusts this header only, not the model-written summary below.
   if (tests.status === "passing") lines.push("<!-- claudevin:tests=pass -->");
   else if (tests.status === "failing") lines.push("<!-- claudevin:tests=fail -->");
+  if (["pass", "fail", "skipped"].includes(device.status)) lines.push(`<!-- claudevin:device=${device.status} -->`);
   lines.push(`Draft pull request opened by claudevin for task \`${task.id}\`.`);
   if (task.source?.url) lines.push(`Source: ${task.source.url}`);
   else if (task.source?.number) lines.push(`Source: #${task.source.number}`);
@@ -166,6 +175,11 @@ function buildPrBody({ task, run, stat, tests, d }) {
   else if (tests.status === "passing") lines.push("Status: passing");
   else lines.push("Status: **tests failing** (this draft needs a human look)");
   if (tests.output) lines.push("", "```", tests.output, "```");
+  if (device.status === "skipped") lines.push("", `Device check: skipped (${device.reason})`);
+  else if (device.status === "pass") lines.push("", "Device check: passing");
+  else if (device.status === "fail") lines.push("", "Device check: **failing** (this draft needs a human look)");
+  else if (device.status === "not_run") lines.push("", `Device check: not run (${device.reason})`);
+  if (device.output) lines.push("", "```", device.output, "```");
   lines.push("", "## Diff", "", "```", stat, "```");
   lines.push("", `Turns: ${run.turns}, cost: $${run.costUsd.toFixed(4)}. Review before merging; this agent never merges.`);
   let body = lines.join("\n");
@@ -173,6 +187,42 @@ function buildPrBody({ task, run, stat, tests, d }) {
     body = "<!-- claudevin:pr -->\nDraft pull request opened by claudevin. Summary and test output omitted: possible secret.";
   }
   return body;
+}
+
+/**
+ * Put a claimed task back in the queue to try again later and log `task_deferred`.
+ * Returns the requeue patch for the result, or null when the attempt cap is reached (the caller then fails the task).
+ * With countAttempt false (nothing was spent) the attempt counter and the daily run count are left alone.
+ */
+async function deferTask(d, task, { reason, cls, retryAfterS, countAttempt, modelRan, usage }) {
+  const attempt = task.attempt || 0;
+  if (countAttempt && attempt + 1 >= MAX_DEFER_ATTEMPTS) return null;
+  let wait = Math.max(retryAfterS || 0, DEFER_BACKOFF_S[Math.min(attempt, DEFER_BACKOFF_S.length - 1)]);
+  if (!countAttempt) wait = Math.max(retryAfterS || 60, 30);
+  const notBefore = new Date(d.now().getTime() + wait * 1000);
+  try {
+    d.queue.requeue(task.id, { notBefore, countAttempt });
+  } catch {
+    return null; // the task is not in the queue (should not happen); fail it rather than lose it
+  }
+  try {
+    d.ledger.appendEvent({
+      type: "task_deferred",
+      task_id: task.id,
+      repo: task.repo,
+      kind: task.kind,
+      reason: clip(reason, 200),
+      class: cls,
+      attempt: attempt + (countAttempt ? 1 : 0),
+      not_before: notBefore.toISOString(),
+      retry_after_s: wait,
+      refund_run: !modelRan,
+      cost_usd: usage?.cost_usd || 0,
+    });
+  } catch {
+    /* the ledger is informational */
+  }
+  return { requeued: true, notBefore: notBefore.toISOString() };
 }
 
 /**
@@ -189,6 +239,8 @@ export async function runTask(task, deps = {}) {
   const done = (patch) => makeResult({ duration_ms: d.now().getTime() - t0, ...patch });
   let wt = null;
   let cache = null;
+  let modelRan = false;
+  let spent = null;
 
   const git = (args, cwd) => d.git(args, { cwd });
   const must = async (args, cwd) => {
@@ -227,6 +279,17 @@ export async function runTask(task, deps = {}) {
     const maxTurns = task.limits?.max_turns ?? cfgLimits.max_turns ?? 40;
     const timeoutMs = task.limits?.timeout_ms ?? (cfgLimits.timeout_min ?? 20) * 60_000;
     const maxDiff = Math.min(task.limits?.max_diff_lines ?? Infinity, repoCfg.max_diff_lines ?? 150);
+
+    // Cheap preflight, before any clone or model run: if GitHub's API budget is nearly used up, the PR could not
+    // be opened afterwards and the run would be wasted. Put the task back and look again after the reset.
+    if (typeof d.checkResource === "function") {
+      const pre = await d.checkResource("github", d.config.resources?.github || {}, { gh: d.gh, ...d.resourceDeps });
+      if (!pre.ok) {
+        const q = await deferTask(d, task, { reason: `github: ${pre.detail}`, cls: "preflight", retryAfterS: pre.retry_after_s, countAttempt: false, modelRan: false });
+        if (q) return done({ outcome: "failed", requeued: true, notes: `deferred before the model run: ${pre.detail}` });
+        // Could not requeue: fall through and run (the PR step may still fail and be classified there).
+      }
+    }
 
     // 1 and 2 run under a per-repo lock: parallel tasks for one repo would otherwise race to clone the
     // same cache directory and to modify the same bare repository.
@@ -303,6 +366,8 @@ export async function runTask(task, deps = {}) {
       claudeBin: d.claudeBin,
     }, { env: repoCfg.env });
     const usage = { cost_usd: run.costUsd || 0, turns: run.turns || 0 };
+    modelRan = true;
+    spent = usage;
 
     if (run.quota) {
       d.guard.setQuotaPause(cfgLimits.quota_pause_hours ?? 6);
@@ -350,6 +415,17 @@ export async function runTask(task, deps = {}) {
     tests.output = tail(tests.output, 3000);
     if (d.guard.scanForSecrets(tests.output).length) tests.output = "(test output omitted: possible secret)";
 
+    // 8b. Device tests (optional). They need the attached phone, which is shared. If it is not available right
+    // now the step is skipped, not waited for: the PR says so and gets the label needs-device-check.
+    const device = { status: "none", reason: "", output: "", serial: null };
+    if (repoCfg.device_test_commands.length) {
+      if (tests.status === "failing") {
+        Object.assign(device, { status: "not_run", reason: "the normal tests failed" });
+      } else {
+        await runDeviceTests({ d, task, repoCfg, wt, timeoutMs, device });
+      }
+    }
+
     // 9. Push (harness only, never to the default branch, never forced) and open the draft PR.
     if (!branch.startsWith("claude/") || branch === defaultBranch) throw new Error("refusing to push this branch");
     await must(["push", "origin", `HEAD:refs/heads/${branch}`], wt);
@@ -362,12 +438,23 @@ export async function runTask(task, deps = {}) {
       pr = { number, html_url: `https://github.com/${task.repo}/pull/${number}` };
       commentOn = number || null;
       message = `I pushed a new commit to this pull request (tests ${tests.status}).`;
+      if (device.status === "skipped") message += `\nDevice check: skipped (${device.reason})`;
+      else if (device.status === "pass" || device.status === "fail") message += `\nDevice check: ${device.status === "pass" ? "passing" : "failing"}`;
       notes = `pushed to existing PR branch, tests ${tests.status}`;
     } else {
-      const body = buildPrBody({ task, run, stat, tests, d });
+      const body = buildPrBody({ task, run, stat, tests, device, d });
       pr = await d.github.createDraftPull(task.repo, { title, head: branch, base: defaultBranch, body }, { gh: d.gh });
       message = `I opened a draft pull request: ${pr.html_url}`;
       notes = `draft PR opened, tests ${tests.status}`;
+    }
+    if (device.status !== "none") notes += `, device ${device.status}`;
+    if (device.status === "skipped" && pr.number) {
+      try {
+        if (typeof d.github.ensureLabel === "function") await d.github.ensureLabel(task.repo, { name: DEVICE_LABEL, color: "fbca04", description: "Device tests did not run; check on a phone before merging" }, { gh: d.gh });
+        await d.github.addLabel(task.repo, pr.number, DEVICE_LABEL, { gh: d.gh });
+      } catch (err) {
+        notes += `; could not add label ${DEVICE_LABEL}: ${clip(err.message, 100)}`;
+      }
     }
     // Carry "hold" and "needs-owner" from the source issue to the PR: the release policy reads PR labels.
     if (!continueBranch && task.source?.type === "issue" && task.source.number && typeof d.github.getIssue === "function" && typeof d.github.addLabel === "function") {
@@ -397,7 +484,24 @@ export async function runTask(task, deps = {}) {
     }
     return done({ ...usage, outcome: "pr_opened", pr_url: pr.html_url, branch, notes });
   } catch (err) {
-    return done({ outcome: "failed", notes: clip(String(err?.message || err), 400) });
+    const msg = String(err?.message || err);
+    // A rate limit, a GitHub 5xx or a network error is not the task's fault: put it back and try later.
+    const cls = classifyTransient(msg);
+    if (cls) {
+      let retry = cls.retry_after_s;
+      if (cls.kind === "rate_limit" && typeof d.checkResource === "function") {
+        try {
+          const g = await d.checkResource("github", d.config?.resources?.github || {}, { gh: d.gh, ...d.resourceDeps });
+          if (!g.ok && g.retry_after_s) retry = g.retry_after_s;
+        } catch {
+          /* keep the default backoff */
+        }
+      }
+      const q = await deferTask(d, task, { reason: msg, cls: cls.kind, retryAfterS: retry, countAttempt: true, modelRan, usage: spent });
+      if (q) return done({ ...(spent || {}), outcome: "failed", requeued: true, notes: `deferred (${cls.kind}), will retry after ${q.notBefore}: ${clip(msg, 200)}` });
+      return done({ ...(spent || {}), outcome: "failed", notes: `${clip(msg, 300)} (${cls.kind}; gave up after ${MAX_DEFER_ATTEMPTS} attempts)` });
+    }
+    return done({ outcome: "failed", notes: clip(msg, 400) });
   } finally {
     if (wt && cache) {
       try {
@@ -408,4 +512,53 @@ export async function runTask(task, deps = {}) {
       }
     }
   }
+}
+
+/**
+ * Run `device_test_commands` on the attached phone, inside the shared phone lock. Fills `device`:
+ * status "pass", "fail" or "skipped" (reason says why). Never waits for the phone and never throws.
+ */
+async function runDeviceTests({ d, task, repoCfg, wt, timeoutMs, device }) {
+  const devCfg = d.config.resources?.device || {};
+  const rdeps = { gh: d.gh, ...d.resourceDeps };
+  const skip = (why) => Object.assign(device, { status: "skipped", reason: clip(why, 200) });
+  let chk;
+  try {
+    chk = await d.checkResource("device", { serial: devCfg.serial, lock_file: devCfg.lock_file, max_claim_minutes: devCfg.max_claim_minutes }, rdeps);
+  } catch (err) {
+    return skip(`device check failed: ${err.message}`);
+  }
+  if (!chk.ok) return skip(`${chk.reason}: ${chk.detail}`);
+  let out = "";
+  try {
+    await d.withDevice(
+      {
+        serial: chk.serial || devCfg.serial || undefined,
+        session: `claudevin-${task.id}`,
+        purpose: `device tests for ${task.repo} (${task.id})`,
+        etaMin: Math.min(60, Math.ceil(timeoutMs / 60_000)),
+        lockFile: devCfg.lock_file,
+        maxClaimMinutes: devCfg.max_claim_minutes,
+      },
+      async ({ serial }) => {
+        device.serial = serial;
+        device.status = "pass";
+        for (const cmd of repoCfg.device_test_commands) {
+          const r = await d.runCmd(cmd[0], cmd.slice(1), { cwd: wt, timeoutMs, env: { ...repoCfg.env, ANDROID_SERIAL: serial } });
+          out += `$ ${cmd.join(" ")}\n${tail(`${r.stdout}\n${r.stderr}`, 1500)}\n`;
+          if (r.code !== 0 || r.timedOut) {
+            device.status = "fail";
+            break;
+          }
+        }
+      },
+      rdeps,
+    );
+  } catch (err) {
+    if (err?.code === "device_unavailable") return skip(`${err.reason}: ${err.result?.detail || err.message}`);
+    device.status = "fail";
+    out += `device step error: ${clip(err?.message || err, 300)}\n`;
+  }
+  device.output = tail(out, 3000);
+  if (d.guard.scanForSecrets(device.output).length) device.output = "(device test output omitted: possible secret)";
 }

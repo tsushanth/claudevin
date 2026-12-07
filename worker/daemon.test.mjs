@@ -6,7 +6,7 @@ import { useTempState } from "../test/helpers.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import * as queue from "../lib/queue.mjs";
 import { setQuotaPause } from "../lib/guard.mjs";
-import { runOnce, dispatch, main } from "./daemon.mjs";
+import { runOnce, dispatch, main, resetWaitLog } from "./daemon.mjs";
 
 let state;
 beforeEach(() => {
@@ -31,6 +31,7 @@ function handlers() {
     reviewer: { reviewPr: mk("reviewPr", "reviewed") },
     knowledge: { captureLesson: mk("captureLesson", "lesson_added"), generateWiki: mk("generateWiki", "wiki_updated"), getContext: () => "" },
     fanout: null,
+    checkAll: async () => ({ ok: true, results: [] }), // no real gh or disk probe in tests
   };
 }
 
@@ -207,4 +208,63 @@ test("background mode returns before the tasks finish, so free slots can be refi
   release();
   await Promise.all([r1.done, r2.done]);
   assert.equal(queue.list({ status: "done" }).length, 3);
+});
+
+// ---- resource gate (docs/RESOURCES.md)
+const missing = (name, retry, detail = "low") => ({ ok: false, results: [{ name, ok: false, reason: `${name}_low`, retry_after_s: retry, detail }] });
+const okAll = { ok: true, results: [] };
+
+test("resource gate: a missing resource claims nothing, a recovered one lets work start", async () => {
+  resetWaitLog();
+  const t = add("issue");
+  const h = handlers();
+  let answer = missing("github", 90, "5 requests left, need 300; resets in 2 min");
+  const asked = [];
+  h.checkAll = async (names, cfg) => (asked.push([names, cfg.github.min_remaining]), answer);
+  const logs = [];
+  const d = { ...h, config: cfg(), log: (m) => logs.push(m) };
+  const r1 = await runOnce(d);
+  assert.deepEqual(r1, { ran: 0, reason: "waiting_for_github", retry_after_s: 90 });
+  assert.equal(queue.get(t.id).status, "queued");
+  assert.equal(h.seen.length, 0);
+  assert.deepEqual(asked[0], [["github", "disk"], 300]);
+  answer = okAll;
+  const r2 = await runOnce(d);
+  assert.equal(r2.ran, 1);
+  assert.equal(queue.get(t.id).status, "done");
+  assert.ok(logs.some((l) => /resources available again/.test(l)));
+});
+
+test("resource gate: logs once per change of reason, not on every pass", async () => {
+  resetWaitLog();
+  add("issue");
+  const h = handlers();
+  let answer = missing("github", 30);
+  h.checkAll = async () => answer;
+  const logs = [];
+  const d = { ...h, config: cfg(), log: (m) => logs.push(m) };
+  for (let i = 0; i < 4; i++) await runOnce(d);
+  assert.equal(logs.filter((l) => /waiting for/.test(l)).length, 1);
+  answer = missing("disk", 600);
+  const r = await runOnce(d);
+  assert.equal(r.reason, "waiting_for_disk");
+  assert.equal(r.retry_after_s, 600);
+  assert.equal(logs.filter((l) => /waiting for/.test(l)).length, 2);
+});
+
+test("resource gate: require_before_claim [] turns it off, and a full pool does not ask at all", async () => {
+  resetWaitLog();
+  add("issue");
+  const h = handlers();
+  let asks = 0;
+  h.checkAll = async () => (asks++, missing("github", 30));
+  const off = loadConfig({ owner_login: "owner", limits: { max_concurrent: 5, max_runs_per_day: 50 }, resources: { require_before_claim: [] }, repos: { "acme/widgets": {} } });
+  assert.equal((await runOnce({ ...h, config: off })).ran, 1);
+  assert.equal(asks, 0);
+  add("issue");
+  await runOnce({ ...h, config: cfg({ max_concurrent: 1 }), background: false }); // gate asks, finds github missing
+  assert.equal(asks, 1);
+  queue.claimNext(); // fill the only slot
+  await runOnce({ ...h, config: cfg({ max_concurrent: 1 }) });
+  assert.equal(asks, 1, "no gh call when there is no free slot anyway");
 });

@@ -37,6 +37,13 @@ A `comment` task with `spec.continue_branch` (a `claude/...` branch, must alread
 out that branch, runs the model, and pushes the new commit to the same branch (fast-forward). No new PR is
 opened and no second `pr_opened` event is written; the harness comments on `spec.pr_number`.
 
+## Resource checks
+
+The worker checks `github` and `disk` before it claims anything and `github` again before the model run;
+rate limits, 5xx and network errors defer the task (`not_before`, at most 5 attempts) instead of failing
+it; `device_test_commands` run on the attached phone under the phone lock or are skipped. See
+[RESOURCES.md](RESOURCES.md).
+
 ## Flags used (Claude Code 2.1.330, checked with `claude --help`)
 
 `-p <prompt>`, `--output-format json`, `--max-turns N`, `--permission-mode dontAsk`,

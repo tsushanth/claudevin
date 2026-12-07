@@ -10,6 +10,7 @@ import { runTask as realRunTask } from "./run-task.mjs";
 import { runLLM } from "../llm/index.mjs";
 import { run as realRun } from "../lib/exec.mjs";
 import * as githubLib from "../lib/github.mjs";
+import { checkAll as realCheckAll, firstWait, waitingText, nextDelayMs, DEFAULT_REQUIRE_BEFORE_CLAIM } from "../lib/resources.mjs";
 
 export const TASK_KINDS = ["issue", "comment", "scheduled", "child", "review", "lesson", "wiki"];
 const IMPLEMENT_KINDS = ["issue", "comment", "scheduled", "child"];
@@ -34,6 +35,7 @@ async function fillDeps(deps = {}) {
   d.runClaude ??= (opts, cd) => runLLM(opts, { ...cd, run: d.run, claudeBin: d.claudeBin, config: d.config });
   d.config ??= loadConfig();
   d.log ??= (msg) => process.stderr.write(`[worker] ${msg}\n`);
+  d.checkAll ??= realCheckAll;
   d.knowledge ??= {};
   if (!d.knowledge.captureLesson) Object.assign(d.knowledge, (await optionalImport("../knowledge/lessons.mjs")) || {});
   if (!d.knowledge.generateWiki) Object.assign(d.knowledge, (await optionalImport("../knowledge/wiki.mjs")) || {});
@@ -84,11 +86,43 @@ export async function dispatch(task, d) {
   }
 }
 
+// The last reason the worker waited for a resource, so the log gets one line per change and not one per pass.
+let lastWait = null;
+/** Forget the last wait reason (tests). */
+export function resetWaitLog() {
+  lastWait = null;
+}
+
 /**
- * One pass: respect the quota pause, the daily cap and the concurrency cap, then
- * claim and run tasks (in parallel up to the free slots).
+ * Check what the worker needs before it claims anything (config.resources.require_before_claim).
+ * @returns {Promise<null|{reason:string, retry_after_s:number}>} null when everything is available
+ */
+async function resourceGate(d) {
+  const cfg = d.config.resources || {};
+  const need = cfg.require_before_claim ?? DEFAULT_REQUIRE_BEFORE_CLAIM;
+  let wait = null;
+  if (need.length) {
+    const check = await d.checkAll(need, cfg, { gh: d.gh, run: d.run, now: d.now });
+    wait = firstWait(check);
+  }
+  if (!wait) {
+    if (lastWait) d.log(`resources available again (was waiting for ${lastWait}); claiming resumes`);
+    lastWait = null;
+    return null;
+  }
+  const key = `${wait.name}:${wait.reason}`;
+  if (lastWait !== key) {
+    d.log(`waiting for ${wait.results.map(waitingText).join("; ")}; tasks stay queued, the worker looks again in ${Math.min(wait.retry_after_s, 120)} s`);
+    lastWait = key;
+  }
+  return { reason: `waiting_for_${wait.name}`, retry_after_s: wait.retry_after_s };
+}
+
+/**
+ * One pass: respect the quota pause, the daily cap and the concurrency cap, check that the resources the
+ * worker needs exist (GitHub budget, disk), then claim and run tasks (in parallel up to the free slots).
  * @param {object} [deps]
- * @returns {Promise<{ran:number, reason?:string}>}
+ * @returns {Promise<{ran:number, reason?:string, retry_after_s?:number}>}
  */
 export async function runOnce(deps = {}) {
   const d = await fillDeps(deps);
@@ -106,6 +140,10 @@ export async function runOnce(deps = {}) {
   const today = d.ledger.runsToday();
   const slots = Math.min(maxConcurrent - running, maxPerDay - today);
   if (slots <= 0) return { ran: 0, reason: running >= maxConcurrent ? "max_concurrent" : "max_runs_per_day" };
+
+  // Nothing is claimed while a required resource is missing: the tasks stay queued and no model run is spent.
+  const wait = await resourceGate(d);
+  if (wait) return { ran: 0, ...wait };
 
   const claimed = [];
   for (let i = 0; i < slots; i++) {
@@ -173,21 +211,25 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   process.on("SIGTERM", onSignal);
   process.on("SIGINT", onSignal);
   const inflight = new Set();
+  let waitSeconds;
   try {
     do {
+      waitSeconds = undefined;
       try {
         const r = await runOnce(once ? deps : { ...deps, background: true });
         if (r.done) {
           inflight.add(r.done);
           r.done.finally(() => inflight.delete(r.done)).catch(() => {});
         }
-        if (once) process.stdout.write(`${JSON.stringify({ ran: r.ran, ...(r.reason ? { reason: r.reason } : {}) })}\n`);
+        waitSeconds = r.retry_after_s;
+        if (once) process.stdout.write(`${JSON.stringify({ ran: r.ran, ...(r.reason ? { reason: r.reason } : {}), ...(r.retry_after_s ? { retry_after_s: r.retry_after_s } : {}) })}\n`);
       } catch (err) {
         process.stderr.write(`[worker] pass failed: ${String(err?.message || err).slice(0, 300)}\n`);
       }
       if (once || stop) break;
       await new Promise((resolve) => {
-        const t = setTimeout(resolve, deps.loopMs ?? loopDelayMs());
+        // Waiting for a resource: look again after min(retry_after_s, 120 s) instead of the normal delay.
+        const t = setTimeout(resolve, deps.loopMs ?? nextDelayMs(waitSeconds, loopDelayMs()));
         wake = () => {
           clearTimeout(t);
           resolve();

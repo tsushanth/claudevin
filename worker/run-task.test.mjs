@@ -125,6 +125,7 @@ function deps(over = {}) {
     config: makeConfig(),
     remoteUrl: () => remote,
     github: fakeGithub(),
+    checkResource: async (name) => ({ name, ok: true, reason: null, retry_after_s: null, detail: "fake" }), // no real gh, adb or disk probe
     knowledge: { getContext: () => "" },
     now: () => new Date("2026-12-07T17:00:00Z"),
     runClaude: stubClaude((cwd) => fs.writeFileSync(path.join(cwd, "app.js"), "export const a = 2;\n")),
