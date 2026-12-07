@@ -86,10 +86,17 @@ function makeTask(over = {}) {
   };
 }
 
-function fakeGithub() {
-  const calls = { pulls: [], comments: [] };
+function fakeGithub(issueLabels = []) {
+  const calls = { pulls: [], comments: [], labels: [] };
   return {
     calls,
+    async getIssue() {
+      return { labels: issueLabels.map((name) => ({ name })) };
+    },
+    async addLabel(repo, number, label) {
+      calls.labels.push({ repo, number, label });
+      return {};
+    },
     async createDraftPull(repo, args) {
       calls.pulls.push({ repo, ...args });
       return { number: 7, html_url: `https://github.com/${repo}/pull/7` };
@@ -314,4 +321,21 @@ test("continue_branch must be an existing claude/ branch", async () => {
   const missing = await runTask(makeTask({ kind: "comment", spec: { title: "T", body: "B", continue_branch: "claude/nope" } }), d);
   assert.equal(missing.outcome, "failed");
   assert.equal(d.runClaude.calls.length, 0);
+});
+
+test("hold and needs-owner labels on the source issue are copied to the PR", async () => {
+  const d = deps({ github: fakeGithub(["claude-agent", "hold", "needs-owner", "factory"]) });
+  const res = await runTask(makeTask(), d);
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  assert.deepEqual(d.github.calls.labels, [
+    { repo: REPO, number: 7, label: "hold" },
+    { repo: REPO, number: 7, label: "needs-owner" },
+  ]);
+});
+
+test("no hold labels on the issue means no labels added", async () => {
+  const d = deps({ github: fakeGithub(["claude-agent"]) });
+  const res = await runTask(makeTask(), d);
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  assert.deepEqual(d.github.calls.labels, []);
 });

@@ -75,6 +75,7 @@ The factory never edits `config/repos.json`, its own guardrails, allowlists, den
 | `pr_reverted` | `pr_number, revert_commit` (a revert found on the default branch) |
 | `deploy` | `pr_number, merge_sha, ok, code, command, on_default_branch, tail` or `skipped` |
 | `breaker_tripped` | `prs[]` |
+| `ideas_run` | `ok, cost_usd, turns, ideas_returned, ideas_accepted` (one per research step of the `ideas` scout; counts toward the daily run cap) |
 | `factory_paused`, `factory_error`, `factory_tick`, `factory_notify`, `retro_written` | small bookkeeping events |
 
 ## Learning: the event join

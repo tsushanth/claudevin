@@ -12,7 +12,7 @@ import { run as realRun, scrubbedEnv } from "../lib/exec.mjs";
 import { isQuotaText } from "../lib/guard.mjs";
 
 /** Roles that must not modify the working tree. */
-export const READONLY_ROLES = ["review", "lesson", "wiki", "plan"];
+export const READONLY_ROLES = ["review", "lesson", "wiki", "plan", "research"];
 
 const TAIL_BYTES = 4096;
 const STDERR_CHARS = 2000;

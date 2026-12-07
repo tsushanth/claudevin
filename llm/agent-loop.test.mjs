@@ -262,14 +262,15 @@ test("tool failures are returned to the model and do not stop the loop", async (
   assert.doesNotMatch(JSON.stringify(r.raw), /A=1/);
 });
 
-test("environment passed to tools is the injected deps.env only", async () => {
+test("environment passed to tools is deps.toolEnv only (deps.env holds the provider key and never reaches tools)", async () => {
   let got;
   const t = fake([{ toolCalls: [call("c", "run_command", { command: "echo hi" })] }, { text: "ok" }]);
   const r = await agentLoop({
     opts: { prompt: "x", cwd: tmp(), allowedTools: [...EDIT, "Bash(echo:*)"] },
     transport: t,
     deps: {
-      env: { FOO: "1" },
+      env: { PROVIDER_SECRET_STAND_IN: "1" },
+      toolEnv: { FOO: "1" },
       makeTools: (o) => {
         got = o;
         return { specs: [{ name: "run_command", description: "", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } }], call: async () => ({ ok: true, output: "hi" }) };

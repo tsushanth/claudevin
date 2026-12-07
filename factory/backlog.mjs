@@ -207,6 +207,14 @@ export async function runScouts(deps = {}) {
     now: () => now,
     fetch: d.fetch,
     env: d.env,
+    // For the ideas scout (model call, cost guards). Undefined values fall back to the real modules.
+    config,
+    runClaude: d.runClaude,
+    runLLM: d.runLLM,
+    ledger: d.ledger,
+    quotaPaused: d.quotaPaused,
+    setQuotaPause: d.setQuotaPause,
+    claudeDeps: d.claudeDeps,
   };
   const result = { created: [], skipped: [] };
   const weights = readWeights();

@@ -39,6 +39,21 @@ test("default deny list covers push, network and secrets", () => {
   assert.ok(defaultDisallowedTools(["Bash"]).includes("Bash"));
 });
 
+test("allowWeb lifts the web deny only for tools that are also allowed; addDirs adds --add-dir", () => {
+  const research = ["Read", "Glob", "Grep", "WebSearch", "WebFetch"];
+  const off = val(buildArgv({ prompt: "x", allowedTools: research }), "--disallowedTools").split(",");
+  assert.ok(off.includes("WebFetch") && off.includes("WebSearch"));
+  const argv = buildArgv({ prompt: "x", allowedTools: research, allowWeb: true, disallowedTools: ["Edit", "Write", "Bash"], addDirs: ["/tmp/src", "-bad"] });
+  const denied = val(argv, "--disallowedTools").split(",");
+  assert.ok(!denied.includes("WebFetch") && !denied.includes("WebSearch"));
+  for (const t of ["Edit", "Write", "Bash", "Bash(curl:*)"]) assert.ok(denied.includes(t), t);
+  assert.equal(val(argv, "--add-dir"), "/tmp/src");
+  assert.ok(!argv.includes("-bad"));
+  // allowWeb without the tools in the allow list changes nothing
+  const noAllow = val(buildArgv({ prompt: "x", allowWeb: true }), "--disallowedTools").split(",");
+  assert.ok(noAllow.includes("WebFetch"));
+});
+
 test("buildArgv guards odd input", () => {
   assert.throws(() => buildArgv({ prompt: "  " }));
   assert.equal(buildArgv({ prompt: "-x" })[1], " -x");

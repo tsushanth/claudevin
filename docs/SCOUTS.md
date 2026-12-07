@@ -18,6 +18,7 @@ makes are new issues, best-effort labels and ledger events.
 | `coverage-gaps` | exported functions that no test file mentions, ranked by `git log` churn (180 days) | source file, top 5 | 1-4 by churn |
 | `todo-debt` | TODO/FIXME/HACK comments older than 90 days by `git blame` | file, top 5 | 1-2 |
 | `error-feed` | a JSON feed of recurring errors | feed entry above a count threshold, top 5 | 1-5 by count |
+| `ideas` | product metrics and competitor information, one model research step per refresh (see `docs/IDEAS.md`) | improvement idea, top `max_ideas` (default 3) | 1-5 by impact x confidence |
 
 Notes on behaviour:
 
@@ -39,11 +40,15 @@ Per repo in `config/repos.json`:
 
 ```json
 "scouts": {
-  "enabled": ["failing-tests", "ci-failures", "deps", "coverage-gaps", "todo-debt", "error-feed"],
+  "enabled": ["failing-tests", "ci-failures", "deps", "coverage-gaps", "todo-debt", "error-feed", "ideas"],
   "max_issue_title": 120,
   "error_feed": { "url": "https://errors.example.com/feed.json", "header_env": "ERROR_FEED_AUTH", "min_count": 10 }
 }
 ```
+
+`ideas` is configured under `scouts.ideas` (metrics command, competitors, limits); see `docs/IDEAS.md`.
+Unlike the other scouts it calls a model (role `research`), so it has its own cooldown (`min_days_between_runs`),
+input hash and ledger event `ideas_run`.
 
 Optional tuning keys inside `scouts`: `test_timeout_ms` (default 900000),
 `coverage_max_files` (5), `todo_min_age_days` (90).

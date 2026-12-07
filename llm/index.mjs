@@ -11,8 +11,17 @@
 // See docs/PROVIDERS.md.
 import { spawnSync } from "node:child_process";
 
-export const ROLES = ["implement", "review", "lesson", "wiki", "plan"];
+export const ROLES = ["implement", "review", "lesson", "wiki", "plan", "research"];
 export const DEFAULT_PROVIDER = "claude-code";
+
+/**
+ * The research role (factory ideas scout) reads the web and the repo and writes nothing.
+ * runLLM forces these lists whatever the caller passes: callers may only narrow the allow list.
+ * Web tools exist only for the claude-code provider; every other provider gets none.
+ */
+export const RESEARCH_ALLOWED_TOOLS = ["Read", "Glob", "Grep", "WebSearch", "WebFetch"];
+export const RESEARCH_DISALLOWED_TOOLS = ["Edit", "Write", "Bash"];
+const WEB_TOOLS = ["WebSearch", "WebFetch"];
 
 const LOADERS = {
   "claude-code": () => import("./claude-code.mjs"),
@@ -42,7 +51,7 @@ export function resolveProvider(config, role = "implement") {
 
 /**
  * Run the model for one task.
- * @param {object} opts runClaude opts, plus `role` (implement|review|lesson|wiki|plan)
+ * @param {object} opts runClaude opts, plus `role` (implement|review|lesson|wiki|plan|research)
  * @param {object} [deps] {config, providers (test override), run, fetch, env, claudeBin, ...}
  * @returns {Promise<object>} runClaude result shape
  */
@@ -55,14 +64,34 @@ export async function runLLM(opts, deps = {}) {
   if (!load) throw new Error(`unknown llm provider ${JSON.stringify(name)} (use one of: ${PROVIDER_NAMES.join(", ")})`);
   const mod = typeof load === "function" ? await load() : load;
   if (typeof mod.run !== "function") throw new Error(`llm provider ${name} has no run()`);
-  const o = { ...opts, role };
+  let o = { ...opts, role };
+  if (role === "research") o = hardenResearch(o, name === "claude-code");
   let d = deps;
   if (name !== "claude-code") {
     // A model alias meant for Claude Code ("sonnet") means nothing to another provider.
     o.model = cfg.model || undefined;
-    d = { ...deps, env: withKeychainSecrets(cfg, deps.env ?? process.env, deps.keychainGet) };
+    // deps.env = extras the caller wants tools to see (e.g. ANDROID_HOME). The provider key lookup
+    // gets the full environment plus the Keychain, but tools only ever get the extras.
+    d = { ...deps, toolEnv: deps.env || {}, env: withKeychainSecrets(cfg, { ...process.env, ...(deps.env || {}) }, deps.keychainGet) };
   }
   return mod.run(o, cfg, d);
+}
+
+/**
+ * Force the research tool lists: only read tools (plus web tools when `web` and the caller asked
+ * for them with `allowWeb: true`), and Edit/Write/Bash/NotebookEdit always denied. Pure.
+ * @param {object} opts
+ * @param {boolean} web true when the provider has web tools (claude-code)
+ * @returns {object} new opts with allowedTools, disallowedTools, allowWeb set
+ */
+export function hardenResearch(opts, web) {
+  const useWeb = Boolean(web && opts.allowWeb === true);
+  const asked = Array.isArray(opts.allowedTools) ? opts.allowedTools : RESEARCH_ALLOWED_TOOLS;
+  const allowed = [...new Set(asked.map(String))].filter((t) => RESEARCH_ALLOWED_TOOLS.includes(t) && (useWeb || !WEB_TOOLS.includes(t)));
+  const denied = [...new Set([...(opts.disallowedTools || []).map(String), ...RESEARCH_DISALLOWED_TOOLS, "NotebookEdit"])].filter(
+    (t) => !(useWeb && WEB_TOOLS.includes(t)),
+  );
+  return { ...opts, allowedTools: allowed, disallowedTools: denied, allowWeb: useWeb };
 }
 
 /** Read one generic password from the macOS Keychain. Returns null if absent or not on macOS. */

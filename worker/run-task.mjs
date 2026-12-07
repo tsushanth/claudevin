@@ -89,7 +89,7 @@ export async function resolveDeps(deps = {}) {
   d.ledger ??= ledgerLib;
   d.queue ??= queueLib;
   d.run ??= realRun; // runs the claude process
-  d.runCmd ??= (cmd, args, o) => realRun(cmd, args, { ...o, scrubEnv: true }); // setup and test commands
+  d.runCmd ??= (cmd, args, o) => realRun(cmd, args, { ...o, scrubEnv: true }); // setup and test commands; o.env carries the repo env extras
   d.git ??= (args, o = {}) =>
     realRun("git", ["-c", "core.hooksPath=/dev/null", ...args], {
       cwd: o.cwd,
@@ -223,7 +223,7 @@ export async function runTask(task, deps = {}) {
 
     // 3. Setup commands (run by the harness, not by the model).
     for (const cmd of repoCfg.setup_commands) {
-      const r = await d.runCmd(cmd[0], cmd.slice(1), { cwd: wt, timeoutMs });
+      const r = await d.runCmd(cmd[0], cmd.slice(1), { cwd: wt, timeoutMs, env: repoCfg.env });
       if (r.code !== 0 || r.timedOut) {
         return done({ outcome: "failed", branch, notes: `setup failed: ${cmd.join(" ")}: ${tail(r.stderr || r.stdout, 300)}` });
       }
@@ -255,7 +255,7 @@ export async function runTask(task, deps = {}) {
       disallowedTools: defaultDisallowedTools(),
       settingsPath,
       claudeBin: d.claudeBin,
-    });
+    }, { env: repoCfg.env });
     const usage = { cost_usd: run.costUsd || 0, turns: run.turns || 0 };
 
     if (run.quota) {
@@ -293,7 +293,7 @@ export async function runTask(task, deps = {}) {
     // 8. Tests (a failing run still opens the draft PR, labelled in the body).
     const tests = { status: repoCfg.test_commands.length ? "passing" : "none", output: "" };
     for (const cmd of repoCfg.test_commands) {
-      const r = await d.runCmd(cmd[0], cmd.slice(1), { cwd: wt, timeoutMs });
+      const r = await d.runCmd(cmd[0], cmd.slice(1), { cwd: wt, timeoutMs, env: repoCfg.env });
       const out = tail(`${r.stdout}\n${r.stderr}`, 1500);
       tests.output += `$ ${cmd.join(" ")}\n${out}\n`;
       if (r.code !== 0 || r.timedOut) {
@@ -322,6 +322,18 @@ export async function runTask(task, deps = {}) {
       pr = await d.github.createDraftPull(task.repo, { title, head: branch, base: defaultBranch, body }, { gh: d.gh });
       message = `I opened a draft pull request: ${pr.html_url}`;
       notes = `draft PR opened, tests ${tests.status}`;
+    }
+    // Carry "hold" and "needs-owner" from the source issue to the PR: the release policy reads PR labels.
+    if (!continueBranch && task.source?.type === "issue" && task.source.number && typeof d.github.getIssue === "function" && typeof d.github.addLabel === "function") {
+      try {
+        const issue = await d.github.getIssue(task.repo, task.source.number, { gh: d.gh });
+        const names = (issue?.labels || []).map((l) => (typeof l === "string" ? l : l?.name));
+        for (const label of ["hold", "needs-owner"]) {
+          if (names.includes(label)) await d.github.addLabel(task.repo, pr.number, label, { gh: d.gh });
+        }
+      } catch (err) {
+        notes += `; could not copy hold labels: ${clip(err.message, 100)}`;
+      }
     }
     if (commentOn) {
       try {

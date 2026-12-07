@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveProvider, runLLM, makeRunner, validateLlmConfig, PROVIDER_NAMES } from "./index.mjs";
+import { resolveProvider, runLLM, makeRunner, validateLlmConfig, PROVIDER_NAMES, ROLES, RESEARCH_ALLOWED_TOOLS, RESEARCH_DISALLOWED_TOOLS, hardenResearch } from "./index.mjs";
 
 const OK = { ok: true, text: "x", costUsd: 0, turns: 1, quota: false };
 
@@ -72,4 +72,57 @@ test("secrets_from_keychain fills env for non-claude providers only, env wins", 
   await runLLM({ prompt: "p" }, { config: { llm: { ...llm, provider: "claude-code" } }, providers, env: undefined, keychainGet });
   assert.equal(got, undefined);
   assert.ok(validateLlmConfig({ ...llm, secrets_from_keychain: { A: 1 } }).some((x) => /secrets_from_keychain/.test(x)));
+});
+
+test("research is a known role and llm.roles.research validates", () => {
+  assert.ok(ROLES.includes("research"));
+  assert.deepEqual(validateLlmConfig({ provider: "claude-code", roles: { research: { model: "sonnet" } } }), []);
+  assert.deepEqual(
+    validateLlmConfig({ provider: "openai-compatible", base_url: "http://x/v1", model: "m", roles: { research: { provider: "claude-code" } } }),
+    [],
+  );
+  assert.ok(validateLlmConfig({ roles: { researchh: {} } }).some((x) => /researchh/.test(x)));
+  assert.deepEqual(resolveProvider({ llm: { provider: "openai-compatible", base_url: "http://x/v1", model: "m", roles: { research: { provider: "claude-code" } } } }, "research"), { provider: "claude-code" });
+});
+
+test("research role tool lists: read and web only, never write or bash", async () => {
+  assert.deepEqual(RESEARCH_ALLOWED_TOOLS, ["Read", "Glob", "Grep", "WebSearch", "WebFetch"]);
+  assert.deepEqual(RESEARCH_DISALLOWED_TOOLS, ["Edit", "Write", "Bash"]);
+  let seen;
+  const providers = { "claude-code": { run: async (o) => ((seen = o), OK) } };
+  // a caller that asks for write tools and bash does not get them
+  await runLLM(
+    { prompt: "p", role: "research", allowWeb: true, allowedTools: ["Read", "Edit", "Write", "Bash(ls:*)", "Bash", "WebFetch", "NotebookEdit"], disallowedTools: ["WebSearch"] },
+    { config: {}, providers },
+  );
+  assert.deepEqual(seen.allowedTools, ["Read", "WebFetch"]);
+  for (const t of ["Edit", "Write", "Bash", "NotebookEdit"]) assert.ok(seen.disallowedTools.includes(t), t);
+  assert.ok(!seen.disallowedTools.includes("WebSearch") && !seen.disallowedTools.includes("WebFetch"));
+  assert.equal(seen.allowWeb, true);
+  // defaults when the caller passes nothing
+  await runLLM({ prompt: "p", role: "research", allowWeb: true }, { config: {}, providers });
+  assert.deepEqual(seen.allowedTools, RESEARCH_ALLOWED_TOOLS);
+  // web not requested: no web tools
+  await runLLM({ prompt: "p", role: "research" }, { config: {}, providers });
+  assert.deepEqual(seen.allowedTools, ["Read", "Glob", "Grep"]);
+  assert.equal(seen.allowWeb, false);
+});
+
+test("research role gets no web tools from a non claude-code provider", async () => {
+  let seen;
+  const providers = { "openai-compatible": { run: async (o) => ((seen = o), OK) } };
+  const config = { llm: { provider: "openai-compatible", base_url: "http://x/v1", model: "m" } };
+  await runLLM({ prompt: "p", role: "research", allowWeb: true, model: "sonnet" }, { config, providers });
+  assert.deepEqual(seen.allowedTools, ["Read", "Glob", "Grep"]);
+  assert.equal(seen.allowWeb, false);
+  assert.equal(seen.model, "m");
+  assert.deepEqual(hardenResearch({ allowedTools: ["Bash"] }, true).allowedTools, []);
+});
+
+test("other roles are not touched by the research hardening", async () => {
+  let seen;
+  const providers = { "claude-code": { run: async (o) => ((seen = o), OK) } };
+  await runLLM({ prompt: "p", role: "implement", allowedTools: ["Read", "Edit", "Bash(npm test:*)"] }, { config: {}, providers });
+  assert.deepEqual(seen.allowedTools, ["Read", "Edit", "Bash(npm test:*)"]);
+  assert.equal(seen.allowWeb, undefined);
 });

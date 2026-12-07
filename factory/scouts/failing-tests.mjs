@@ -18,7 +18,7 @@ export async function scan({ repo, repoCfg, deps }) {
   const timeoutMs = scoutsCfg(repoCfg).test_timeout_ms ?? DEFAULT_TIMEOUT_MS;
   return withWorktree(deps, repo, repoCfg, async (dir) => {
     for (const cmd of repoCfg.setup_commands || []) {
-      const r = await run(cmd[0], cmd.slice(1), { cwd: dir, timeoutMs, scrubEnv: true });
+      const r = await run(cmd[0], cmd.slice(1), { cwd: dir, timeoutMs, scrubEnv: true, env: repoCfg.env });
       if (r.code !== 0 || r.timedOut) {
         // An environment problem, not a repo finding: let the caller log and skip.
         throw new Error(`setup command failed: ${cmd.join(" ")} (code ${r.code}${r.timedOut ? ", timed out" : ""})`);
@@ -26,7 +26,7 @@ export async function scan({ repo, repoCfg, deps }) {
     }
     const findings = [];
     for (const cmd of tests) {
-      const r = await run(cmd[0], cmd.slice(1), { cwd: dir, timeoutMs, scrubEnv: true });
+      const r = await run(cmd[0], cmd.slice(1), { cwd: dir, timeoutMs, scrubEnv: true, env: repoCfg.env });
       if (r.code === 0 && !r.timedOut) continue;
       const label = cmd.join(" ");
       const output = [r.stdout, r.stderr].filter(Boolean).join("\n");

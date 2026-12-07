@@ -20,6 +20,8 @@ export const BASE_DISALLOWED_TOOLS = [
   "WebSearch",
 ];
 
+const WEB_TOOLS = ["WebFetch", "WebSearch"];
+
 /** Secret locations the model may not read or edit (paths relative to the home directory). */
 export const SECRET_HOME_PATHS = ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.netrc", "~/.gnupg", "~/.mcp.json"];
 
@@ -75,19 +77,26 @@ export function defaultAllowedTools(allowedBash = []) {
  * @param {string} [opts.model]
  * @param {string} [opts.settingsPath]
  * @param {string} [opts.settingSources] default "project" (never user settings, which may allow too much)
+ * @param {boolean} [opts.allowWeb] true lifts the always-on WebFetch/WebSearch deny (research role only; the tools must also be in allowedTools)
+ * @param {string[]} [opts.addDirs] extra directories the model may read (`--add-dir`)
  * @returns {string[]}
  */
 export function buildArgv(opts) {
   const { prompt, maxTurns = 40, allowedTools, disallowedTools, systemAppend, model, settingsPath } = opts;
   if (typeof prompt !== "string" || !prompt.trim()) throw new Error("buildArgv: prompt is required");
   const allowed = (allowedTools || defaultAllowedTools()).filter((t) => !t.includes(","));
-  const denied = defaultDisallowedTools(disallowedTools || []).filter((t) => !t.includes(","));
+  const webOk = opts.allowWeb === true;
+  const denied = defaultDisallowedTools(disallowedTools || []).filter(
+    (t) => !t.includes(",") && !(webOk && WEB_TOOLS.includes(t) && allowed.includes(t)),
+  );
   // A prompt that starts with "-" would be read as an option.
   const safePrompt = prompt.startsWith("-") ? ` ${prompt}` : prompt;
   const argv = ["-p", safePrompt, "--output-format", "json", "--max-turns", String(Math.max(1, Math.floor(maxTurns)))];
   argv.push("--permission-mode", "dontAsk");
   argv.push("--allowedTools", allowed.join(","));
   argv.push("--disallowedTools", denied.join(","));
+  const dirs = Array.isArray(opts.addDirs) ? opts.addDirs.filter((d) => typeof d === "string" && d && !d.startsWith("-")) : [];
+  if (dirs.length) argv.push("--add-dir", ...dirs);
   if (systemAppend) argv.push("--append-system-prompt", systemAppend);
   if (model) argv.push("--model", model);
   if (settingsPath) argv.push("--settings", settingsPath);

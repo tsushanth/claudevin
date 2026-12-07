@@ -127,7 +127,7 @@ export async function agentLoop({ opts, transport, providerCfg = {}, deps = {} }
       mode: cfg.mode,
       allowedBash: cfg.allowedBash,
       denyCommands: cfg.denyCommands,
-      env: deps.env || {},
+      env: deps.toolEnv || {}, // explicit non-secret extras only; the provider key lives in deps.env and never reaches tools
       limits: providerCfg?.limits || {},
     });
   } catch (e) {

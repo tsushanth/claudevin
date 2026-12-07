@@ -132,7 +132,7 @@ Opt in only. It is never selected automatically and needs a key from the Anthrop
 
 ## Per-role overrides
 
-`llm.roles.<role>` for `implement`, `review`, `lesson`, `wiki`, `plan`. A role block without `provider` is merged over the top-level block, so you can change just the model. A role block with a different `provider` stands alone.
+`llm.roles.<role>` for `implement`, `review`, `lesson`, `wiki`, `plan`, `research`. A role block without `provider` is merged over the top-level block, so you can change just the model. A role block with a different `provider` stands alone.
 
 ```json
 {
@@ -149,6 +149,14 @@ Opt in only. It is never selected automatically and needs a key from the Anthrop
   }
 }
 ```
+
+## The research role (web access)
+
+The `ideas` scout (`docs/IDEAS.md`) calls the model with role `research`. It is read-only by construction: `runLLM` forces the allow list to `Read, Glob, Grep` plus, only for the `claude-code` provider, `WebSearch` and `WebFetch`, and always denies `Edit`, `Write`, `Bash` and `NotebookEdit`, whatever the caller passes. The model runs in a fresh empty temp directory with the default branch checked out beside it, read-only (`--add-dir`). Other providers cannot add a second directory, so they work in the read-only worktree itself, with write tools not offered.
+
+**Web tools exist only for the `claude-code` provider.** `openai-compatible`, `anthropic-api` and `command` have no web tools, so the model there sees only the metrics, the issue history and the repository. For those providers feed competitor data yourself: set `scouts.ideas.competitors.snapshot_command` to a command that prints the competitor page text as JSON (the harness runs it, capped at 128 KB). When that option is set the model gets no web tools even on `claude-code`, so the competitor input is the same everywhere and reproducible.
+
+The `command` provider refuses the `research` role unless `allow_readonly_roles: true`, like the other read-only roles. To run research on Claude Code while everything else uses another provider: `"roles": { "research": { "provider": "claude-code" } }`.
 
 ## What differs between providers
 
