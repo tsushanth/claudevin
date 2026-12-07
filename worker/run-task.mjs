@@ -16,6 +16,21 @@ import { resolveOversight, requiresApproval, inform, AWAITING_LABEL } from "../f
 
 const MAX_QUOTA_ATTEMPTS = 3;
 /** Every comment the harness posts starts with this line so the router never reacts to it. */
+// One lock per repo, in this process: tasks for the same repo take turns on the shared bare cache.
+const repoLocks = new Map();
+export async function lockRepo(slug) {
+  const prev = repoLocks.get(slug) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => (release = r));
+  const tail = prev.then(() => next);
+  repoLocks.set(slug, tail);
+  await prev;
+  return () => {
+    release();
+    if (repoLocks.get(slug) === tail) repoLocks.delete(slug);
+  };
+}
+
 export const NOTE_MARKER = "<!-- claudevin:note -->";
 const CONTINUE_BRANCH_RE = /^claude\/[A-Za-z0-9._\/-]+$/;
 const SYSTEM_APPEND =
@@ -213,23 +228,34 @@ export async function runTask(task, deps = {}) {
     const timeoutMs = task.limits?.timeout_ms ?? (cfgLimits.timeout_min ?? 20) * 60_000;
     const maxDiff = Math.min(task.limits?.max_diff_lines ?? Infinity, repoCfg.max_diff_lines ?? 150);
 
-    // 1. Bare cache clone and fetch.
-    cache = path.join(d.paths.work, "_cache", slug);
-    d.fs.mkdirSync(path.dirname(cache), { recursive: true });
-    if (!d.fs.existsSync(path.join(cache, "HEAD"))) await must(["clone", "--bare", "--quiet", d.remoteUrl(task.repo), cache]);
-    await must(["fetch", "--quiet", "--prune", "origin", `+refs/heads/*:refs/remotes/origin/*`], cache);
-    const base = `refs/remotes/origin/${continueBranch || defaultBranch}`;
-    const baseSha = (await must(["rev-parse", "--verify", `${base}^{commit}`], cache)).trim();
+    // 1 and 2 run under a per-repo lock: parallel tasks for one repo would otherwise race to clone the
+    // same cache directory and to modify the same bare repository.
+    const releaseRepo = await lockRepo(slug);
+    let wtReal;
+    try {
+      // 1. Bare cache clone and fetch.
+      cache = path.join(d.paths.work, "_cache", slug);
+      d.fs.mkdirSync(path.dirname(cache), { recursive: true });
+      if (!d.fs.existsSync(path.join(cache, "HEAD"))) {
+        d.fs.rmSync(cache, { recursive: true, force: true }); // a half-finished earlier clone
+        await must(["clone", "--bare", "--quiet", d.remoteUrl(task.repo), cache]);
+      }
+      await must(["fetch", "--quiet", "--prune", "origin", `+refs/heads/*:refs/remotes/origin/*`], cache);
+      const base = `refs/remotes/origin/${continueBranch || defaultBranch}`;
+      var baseSha = (await must(["rev-parse", "--verify", `${base}^{commit}`], cache)).trim();
 
-    // 2. Worktree on a new branch from the default branch.
-    wt = path.join(d.paths.work, task.id);
-    if (d.fs.existsSync(wt)) {
-      await git(["worktree", "remove", "--force", wt], cache);
-      d.fs.rmSync(wt, { recursive: true, force: true });
+      // 2. Worktree on a new branch from the default branch.
+      wt = path.join(d.paths.work, task.id);
+      if (d.fs.existsSync(wt)) {
+        await git(["worktree", "remove", "--force", wt], cache);
+        d.fs.rmSync(wt, { recursive: true, force: true });
+      }
+      await git(["worktree", "prune"], cache);
+      await must(["worktree", "add", "-B", branch, wt, baseSha], cache);
+      wtReal = d.fs.realpathSync(wt);
+    } finally {
+      releaseRepo();
     }
-    await git(["worktree", "prune"], cache);
-    await must(["worktree", "add", "-B", branch, wt, baseSha], cache);
-    const wtReal = d.fs.realpathSync(wt);
 
     // 3. Setup commands (run by the harness, not by the model).
     for (const cmd of repoCfg.setup_commands) {
