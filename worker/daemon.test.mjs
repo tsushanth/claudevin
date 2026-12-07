@@ -186,3 +186,25 @@ test("an issue without subtasks still goes to runTask", async () => {
   assert.equal(out.status, "done");
   assert.deepEqual(h.seen[0], ["runTask", "issue"]);
 });
+
+test("background mode returns before the tasks finish, so free slots can be refilled", async () => {
+  const h = handlers();
+  let release;
+  const gate = new Promise((r) => (release = r));
+  h.runTask = async () => {
+    await gate;
+    return okResult("pr_opened");
+  };
+  add("issue");
+  add("issue");
+  const d = { ...h, config: cfg({ max_concurrent: 3 }), background: true };
+  const r1 = await runOnce(d);
+  assert.equal(r1.ran, 2);
+  assert.equal(queue.list({ status: "running" }).length, 2);
+  add("issue");
+  const r2 = await runOnce(d); // one free slot: starts the new task while the first two are still running
+  assert.equal(r2.ran, 1);
+  release();
+  await Promise.all([r1.done, r2.done]);
+  assert.equal(queue.list({ status: "done" }).length, 3);
+});

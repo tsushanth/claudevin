@@ -114,7 +114,7 @@ export async function runOnce(deps = {}) {
     claimed.push(task);
   }
 
-  await Promise.all(
+  const all = Promise.all(
     claimed.map(async (task) => {
       const { status, result } = await dispatch(task, d);
       if (result.requeued) return; // run-task already put it back in the queue
@@ -127,6 +127,10 @@ export async function runOnce(deps = {}) {
       if (task.parent_id) await notifyParent(task, d);
     }),
   );
+  // In the daemon loop the passes must not wait for the slowest task of a batch, or free slots sit idle:
+  // the caller gets the promise and keeps polling; running tasks count against the cap through the queue.
+  if (d.background) return { ran: claimed.length, done: all };
+  await all;
   return { ran: claimed.length };
 }
 
@@ -168,11 +172,16 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   };
   process.on("SIGTERM", onSignal);
   process.on("SIGINT", onSignal);
+  const inflight = new Set();
   try {
     do {
       try {
-        const r = await runOnce(deps);
-        if (once) process.stdout.write(`${JSON.stringify(r)}\n`);
+        const r = await runOnce(once ? deps : { ...deps, background: true });
+        if (r.done) {
+          inflight.add(r.done);
+          r.done.finally(() => inflight.delete(r.done)).catch(() => {});
+        }
+        if (once) process.stdout.write(`${JSON.stringify({ ran: r.ran, ...(r.reason ? { reason: r.reason } : {}) })}\n`);
       } catch (err) {
         process.stderr.write(`[worker] pass failed: ${String(err?.message || err).slice(0, 300)}\n`);
       }
@@ -187,6 +196,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       wake = null;
     } while (!stop);
   } finally {
+    await Promise.allSettled([...inflight]); // finish running tasks before exiting
     process.off("SIGTERM", onSignal);
     process.off("SIGINT", onSignal);
   }
