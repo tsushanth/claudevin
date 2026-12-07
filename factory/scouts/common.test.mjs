@@ -83,8 +83,8 @@ test("loadScouts skips unknown names with a warning and collapses duplicates", (
   assert.ok(warnings[0].includes("nope"));
 });
 
-test("registry has all seven scouts, each with name and scan", () => {
-  assert.deepEqual(Object.keys(scouts).sort(), ["ci-failures", "coverage-gaps", "deps", "error-feed", "failing-tests", "ideas", "todo-debt"]);
+test("registry has all eight scouts, each with name and scan", () => {
+  assert.deepEqual(Object.keys(scouts).sort(), ["ci-failures", "coverage-gaps", "deps", "error-feed", "failing-tests", "feature-parity", "ideas", "todo-debt"]);
   for (const [k, m] of Object.entries(scouts)) {
     assert.equal(m.name, k);
     assert.equal(typeof m.scan, "function");

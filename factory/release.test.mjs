@@ -16,6 +16,7 @@ import {
   cleanText,
 } from "./release.mjs";
 import { PR_BODY_MARKER, TESTS_PASS_MARKER, REVIEW_MARKER } from "./policy.mjs";
+import { fakeIssuesGh } from "./oversight-testkit.mjs";
 
 const SHA = "a".repeat(40);
 const MERGE_SHA = "b".repeat(40);
@@ -26,6 +27,8 @@ function config(patch = {}, release = {}) {
   return loadConfig({
     owner_login: "octo",
     factory: { notify_command: ["notify-cmd"] },
+    // These tests are about the release policy, not oversight: info_only without notices keeps them unchanged.
+    oversight: { mode: "info_only", inform_each_action: false },
     repos: { [REPO]: { autonomy: "auto_merge_low_risk", test_commands: [["npm", "test"]], release, ...patch } },
   });
 }
@@ -642,4 +645,221 @@ test("release.mjs never writes the config file and has no other graphql use", ()
   assert.equal((src.match(/"graphql"/g) || []).length, 0);
   assert.equal((src.match(/\["pr", "ready"/g) || []).length, 1);
   assert.equal(/[^\x00-\x7f]/.test(src), false, "ASCII only");
+});
+
+// ---------------------------------------------------------------- oversight integration (docs/OVERSIGHT.md)
+
+/** Like setup(), but with an oversight block and an in-memory GitHub for the approval request issues (#100 and up). */
+function setupOv(oversight, over = {}, cfgPatch = {}, release = {}) {
+  const s = setup(over, cfgPatch, release);
+  const iw = fakeIssuesGh({ repo: REPO, clock: NOW.getTime() });
+  iw.nextNumber = 100;
+  const labelPosts = [];
+  const gh = async (args, o = {}) => {
+    const joined = args.join(" ");
+    if (/^api -X POST repos\/octo\/app\/issues\/7\/labels/.test(joined)) {
+      labelPosts.push(JSON.parse(o.input).labels);
+      return { code: 0, stdout: "[]", stderr: "" };
+    }
+    if (/repos\/octo\/app\/(issues(\?|\s|$)|issues\/(?!7(\/|\s|$))\d+|labels)/.test(joined)) return iw.gh(args, o);
+    return s.w.gh(args, o);
+  };
+  gh.calls = s.w.gh.calls;
+  s.iw = iw;
+  s.labelPosts = labelPosts;
+  s.deps.gh = gh;
+  s.deps.now = () => iw.clock;
+  s.deps.config = loadConfig({
+    owner_login: "octo",
+    factory: { notify_command: ["notify-cmd"] },
+    oversight,
+    repos: { [REPO]: { autonomy: "auto_merge_low_risk", test_commands: [["npm", "test"]], release, ...cfgPatch } },
+  });
+  return s;
+}
+const approvalIssues = (s) => s.iw.issues.filter((i) => /claudevin:approval:/.test(i.body));
+
+test("oversight approve_key_actions: the merge waits for an approval, one request, then proceeds after /approve", async () => {
+  const s = setupOv({ mode: "approve_key_actions" });
+  try {
+    const r1 = await releaseTick(s.deps);
+    assert.deepEqual(r1.actions.map((a) => a.action), ["awaiting_approval"]);
+    assert.deepEqual(s.w.merges, []);
+    assert.deepEqual(s.w.readies, []);
+    assert.equal(approvalIssues(s).length, 1);
+    assert.match(approvalIssues(s)[0].body, /Merge pull request #7/);
+    assert.ok(r1.actions[0].request_url.endsWith("/issues/100"));
+    await releaseTick(s.deps);
+    assert.equal(approvalIssues(s).length, 1, "the next tick does not file a second request");
+    assert.equal(events("release_decision").filter((e) => e.decision === "awaiting_approval").length, 1, "one decision note");
+
+    s.iw.clock += 60_000;
+    s.iw.addComment(100, "octo", "/approve");
+    const r3 = await releaseTick(s.deps);
+    assert.deepEqual(r3.actions.map((a) => a.action), ["merged"]);
+    assert.deepEqual(s.w.merges, [{ merge_method: "squash", sha: SHA }]);
+    assert.equal(s.iw.issue(100).state, "closed");
+    assert.equal(events("release_decision").find((e) => e.decision === "merge").approval.startsWith("approved by octo"), true);
+    assert.equal(events("approval_granted").length, 1);
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("oversight approve_key_actions: a draft is not even marked ready before the approval", async () => {
+  const s = setupOv({ mode: "approve_key_actions" }, { pr: { draft: true } });
+  try {
+    await releaseTick(s.deps);
+    assert.deepEqual(s.w.readies, []);
+    s.iw.clock += 60_000;
+    s.iw.addComment(100, "octo", "/approve");
+    const r = await releaseTick(s.deps);
+    assert.equal(r.actions[0].action, "marked_ready");
+    assert.equal(s.w.readies.length, 1);
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("oversight info_only: the factory merges at once and tells the human (once)", async () => {
+  const s = setupOv({ mode: "info_only" });
+  try {
+    const r = await releaseTick(s.deps);
+    assert.deepEqual(r.actions.map((a) => a.action), ["merged"]);
+    assert.equal(approvalIssues(s).length, 0);
+    const notices = s.run.calls.filter((c) => c.cmd === "notify-cmd" && /proceeding without approval \(info_only\)/.test(c.o.input));
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].o.input, /merge/);
+    assert.equal(events("action_informed").length, 1);
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("oversight hard floor: self_change and restricted_change PRs wait for approval even in info_only", async () => {
+  for (const [file, expect] of [["factory/oversight.test.mjs", /touches the factory itself/], ["docs/pricing.md", /category restricted_change/]]) {
+    const s = setupOv({ mode: "info_only" }, { files: [{ filename: file, additions: 4, deletions: 1, status: "modified" }] });
+    try {
+      const r = await releaseTick(s.deps);
+      assert.deepEqual(r.actions.map((a) => a.action), ["awaiting_approval"], file);
+      assert.deepEqual(s.w.merges, []);
+      assert.equal(approvalIssues(s).length, 1);
+      assert.match(approvalIssues(s)[0].body, expect);
+      assert.equal(s.run.calls.filter((c) => c.cmd === "notify-cmd").length, 0, "nothing is announced as done");
+    } finally {
+      s.st.cleanup();
+    }
+  }
+});
+
+test("oversight: a denial labels the PR, never retries that head sha, and a new sha is asked again", async () => {
+  const s = setupOv({ mode: "approve_key_actions" });
+  try {
+    await releaseTick(s.deps);
+    s.iw.clock += 60_000;
+    s.iw.addComment(100, "octo", "/deny");
+    const r = await releaseTick(s.deps);
+    assert.deepEqual(r.actions.map((a) => a.action), ["approval_denied"]);
+    assert.deepEqual(s.labelPosts, [["claudevin-denied"]]);
+    assert.deepEqual(s.w.merges, []);
+    s.w.pr.labels = [{ name: "claudevin-denied" }];
+    await releaseTick(s.deps);
+    assert.equal(s.labelPosts.length, 1, "label added once");
+    assert.equal(approvalIssues(s).length, 1, "no new request for the denied sha");
+    assert.deepEqual(s.w.merges, []);
+
+    const sha2 = "d".repeat(40);
+    s.w.pr.head.sha = sha2;
+    s.w.reviews = [{ body: reviewBody(sha2), commit_id: sha2, user: { login: "octo" }, submitted_at: "2026-12-07T09:40:00Z" }];
+    const r2 = await releaseTick(s.deps);
+    assert.deepEqual(r2.actions.map((a) => a.action), ["awaiting_approval"]);
+    assert.equal(approvalIssues(s).length, 2);
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("oversight: an unanswered request expires (skip) and the PR is never merged by that request", async () => {
+  const s = setupOv({ mode: "approve_key_actions", approval_timeout_hours: 24 });
+  try {
+    await releaseTick(s.deps);
+    s.iw.clock += 25 * 3600_000;
+    const r = await releaseTick(s.deps);
+    assert.deepEqual(r.actions.map((a) => a.action), ["approval_expired"]);
+    s.iw.addComment(100, "octo", "/approve");
+    const r2 = await releaseTick(s.deps);
+    assert.deepEqual(r2.actions.map((a) => a.action), ["approval_expired"]);
+    assert.deepEqual(s.w.merges, []);
+    assert.equal(events("approval_expired").length, 1);
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("oversight draft_only: the would-merge note says whether approval would be needed", async () => {
+  const s = setupOv({ mode: "approve_key_actions" }, {}, { autonomy: "draft_only" });
+  try {
+    await releaseTick(s.deps);
+    assert.equal(s.w.posts.length, 1);
+    assert.match(s.w.posts[0], /Oversight: merging this would also need a human's \/approve first/);
+    assert.equal(approvalIssues(s).length, 0, "draft_only asks for nothing");
+  } finally {
+    s.st.cleanup();
+  }
+  const s2 = setupOv({ mode: "info_only" }, {}, { autonomy: "draft_only" });
+  try {
+    await releaseTick(s2.deps);
+    assert.match(s2.w.posts[0], /would not need a separate approval/);
+  } finally {
+    s2.st.cleanup();
+  }
+});
+
+test("oversight deploy: the deploy command waits for its own approval, retried on a later tick", async () => {
+  const s = setupOv({ mode: "approve_key_actions", key_actions: ["deploy"] }, { run: { "./deploy.sh": () => ({ code: 0, stdout: "deployed ok", stderr: "", timedOut: false }) } }, {}, { post_merge_check: [["npm", "test"]], deploy_command: ["./deploy.sh"] });
+  try {
+    const r1 = await releaseTick(s.deps);
+    assert.deepEqual(r1.actions.map((a) => a.action), ["merged", "deploy_awaiting_approval"]);
+    assert.equal(s.run.calls.filter((c) => c.cmd === "./deploy.sh").length, 0);
+    assert.equal(events("deploy_pending").length, 1);
+    assert.equal(approvalIssues(s).length, 1);
+    assert.match(approvalIssues(s)[0].body, /Approval needed: deploy/);
+    s.w.pr.head.ref = "someone/else"; // the merged PR is gone from the open list
+    await releaseTick(s.deps);
+    assert.equal(events("deploy_pending").length, 1);
+    assert.equal(approvalIssues(s).length, 1);
+
+    s.iw.clock += 60_000;
+    s.iw.addComment(100, "octo", "/approve");
+    const r3 = await releaseTick(s.deps);
+    assert.deepEqual(r3.actions.map((a) => a.action), ["deployed"]);
+    const dep = s.run.calls.find((c) => c.cmd === "./deploy.sh");
+    assert.equal(dep.o.cwd, s.wt.made.at(-1).dir);
+    assert.equal(events("deploy").at(-1).ok, true);
+    assert.equal(events("deploy").at(-1).merge_sha, MERGE_SHA);
+    await releaseTick(s.deps);
+    assert.equal(s.run.calls.filter((c) => c.cmd === "./deploy.sh").length, 1, "deployed once");
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("oversight deploy: a denied deploy is dropped; a store release is its own action", async () => {
+  const s = setupOv({ mode: "approve_key_actions", key_actions: ["release", "deploy"] }, {}, {}, { post_merge_check: [["npm", "test"]], deploy_command: ["./ship-to-store.sh"], store_release: true });
+  try {
+    await releaseTick(s.deps);
+    assert.match(approvalIssues(s)[0].body, /Approval needed: release/);
+    assert.match(approvalIssues(s)[0].body, /app store/);
+    s.w.pr.head.ref = "someone/else";
+    s.iw.clock += 60_000;
+    s.iw.addComment(100, "octo", "/deny");
+    const r = await releaseTick(s.deps);
+    assert.deepEqual(r.actions.map((a) => a.action), ["deploy_denied"]);
+    assert.equal(events("deploy_dropped").length, 1);
+    await releaseTick(s.deps);
+    assert.equal(s.run.calls.filter((c) => c.cmd === "./ship-to-store.sh").length, 0);
+    assert.equal(events("deploy_dropped").length, 1);
+  } finally {
+    s.st.cleanup();
+  }
 });

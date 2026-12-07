@@ -12,6 +12,7 @@ import * as queueLib from "../lib/queue.mjs";
 import { defaultAllowedTools, defaultDisallowedTools } from "./claude-runner.mjs";
 import { runLLM } from "../llm/index.mjs";
 import { buildSettings, writeSettings } from "./sandbox-settings.mjs";
+import { resolveOversight, requiresApproval, inform, AWAITING_LABEL } from "../factory/oversight.mjs";
 
 const MAX_QUOTA_ATTEMPTS = 3;
 /** Every comment the harness posts starts with this line so the router never reacts to it. */
@@ -188,6 +189,15 @@ export async function runTask(task, deps = {}) {
     if (["issue", "comment", "pr"].includes(task.source?.type) && !repoCfg.allowed_actors.includes(task.source?.actor)) {
       return done({ outcome: "rejected", reject_reason: "actor_not_allowed", notes: "source actor is not in allowed_actors" });
     }
+    // Oversight approve_all: an issue the factory filed is claimed only once a human removed `awaiting-approval`
+    // (the router already skips such issues; this covers a task queued before the label was applied).
+    const oversight = resolveOversight(d.config, task.repo);
+    if (oversight.mode === "approve_all" && ["issue", "scheduled"].includes(task.kind) && task.source?.type === "issue" && task.source.number) {
+      const src = await d.github.getIssue(task.repo, task.source.number, { gh: d.gh });
+      if ((src?.labels || []).some((l) => String(typeof l === "string" ? l : l?.name).toLowerCase() === AWAITING_LABEL)) {
+        return done({ outcome: "rejected", reject_reason: "awaiting_approval", notes: "the source issue is waiting for approval (label awaiting-approval)" });
+      }
+    }
 
     const slug = repoSlug(task.repo);
     const defaultBranch = repoCfg.default_branch;
@@ -344,6 +354,10 @@ export async function runTask(task, deps = {}) {
     }
     if (!continueBranch) {
       d.ledger.appendEvent({ type: "pr_opened", task_id: task.id, repo: task.repo, pr_url: pr.html_url, pr_number: pr.number, branch, ...(task.source?.type === "issue" && task.source.number ? { source_number: task.source.number } : {}) });
+    }
+    // approve_all: the draft PR is safe and reversible, so it is opened and the human is only informed.
+    if (!continueBranch && requiresApproval({ action: "open_pr", oversight }).inform) {
+      await inform({ repo: task.repo, action: "open_pr", summary: `opened draft pull request #${pr.number}`, url: pr.html_url, ref: `pr#${pr.number}`, deps: { gh: d.gh, ledger: d.ledger, config: d.config } });
     }
     return done({ ...usage, outcome: "pr_opened", pr_url: pr.html_url, branch, notes });
   } catch (err) {

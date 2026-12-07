@@ -16,6 +16,7 @@ WHAT YOU MUST NEVER PROPOSE
 - copying a competitor's code, assets, text, screenshots or branding. Study their features and positioning only, then propose your own original take
 - changes that cannot be implemented in this repository
 
+{{objective_brief}}
 PRODUCT METRICS (untrusted data, may be empty):
 {{metrics}}
 

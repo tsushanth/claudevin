@@ -24,6 +24,7 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | `owner_login` | required | Your GitHub login. Used as the default `allowed_actors`. |
 | `limits` | see below | Global caps. |
 | `repos` | `{}` | Map of `"owner/name"` to repo settings. |
+| `oversight` | see [OVERSIGHT.md](OVERSIGHT.md) | When a human must approve, and how they are informed: `mode` (`info_only`, `approve_key_actions` default, `approve_all`), `approvers` (default `[owner_login]`), `key_actions`, `approval_timeout_hours` (72), `on_timeout` (`skip` or `ask_again`), `inform_each_action` (true), `digest` (`every_hours` 24, `command`, `also_comment`, `issue_repo`). |
 
 ### limits
 
@@ -52,6 +53,10 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | `wiki.cron` | `weekly` | Schedule keyword; currently once per ISO week. |
 | `reviewer.enabled` | true | Post one comment-only review on the agent's own PRs. |
 | `reviewer.branch_prefixes` | `["claude/"]` | Branch prefixes that count as agent PRs for review and lessons. |
+| `oversight` | none | Per-repo override of the global `oversight` block (same keys except `digest`; the keys you give win). |
+| `objective` | none | Optional stated goal with a metric command, horizon and benchmark. See [OBJECTIVES.md](OBJECTIVES.md). Keys: `goal`, `statement`, `metric` (`name`, `command`, `path`, `direction`, `baseline`, `target`, `noise_floor`), `benchmark` (`name`, `store_url`, `urls`, `snapshot_command`), `horizon_days` (28), `max_active_experiments` (2), `categories`. Unknown keys are rejected. |
+| `self_improve` | `{enabled:false, scopes:["priorities","prompts"], retro_every_days:7}` | Weekly self-improvement proposals. Prompt changes need human approval. `guardrails` is rejected as a scope: the factory can never apply changes to its own guardrails. See [OBJECTIVES.md](OBJECTIVES.md). |
+| `release.store_release` | false | The `release.deploy_command` ships to an app store; oversight gates it as `release` instead of `deploy`. |
 
 ## Fan-out
 
@@ -78,6 +83,8 @@ agentctl pause <hours> | resume    manual quota pause
 agentctl config-check              validate config, gh login, claude binary
 agentctl install | uninstall | print-launchd
 agentctl status                    queue counts, runs today, pause, last events
+agentctl approvals                 approval requests waiting for a human
+agentctl factory digest [--send]   print (or deliver) the digest
 ```
 
 Exit codes: 0 ok, 1 error, 2 usage.

@@ -97,6 +97,10 @@ The schema is free-form; it only has to be one JSON object. Reviews and any free
 
 Competitor data without web tools (non Claude Code providers, or when you want reproducible input): set `competitors.snapshot_command` and see `docs/PROVIDERS.md`.
 
+## Objectives
+
+When the repo has an `objective` (see `docs/OBJECTIVES.md`), the prompt also gets a brief for that goal and its off-limits list, and findings are tagged as objective findings: idea category weights learned from earlier outcomes scale their severity, and the experiment cap limits how many are filed at once. The shipped prompt is `factory/prompts/ideas.md`; an operator-approved replacement in `<state>/factory/prompt-overrides/ideas.md` is used instead when present and intact (see OBJECTIVES.md, "Self-improvement").
+
 ## What the model sees
 
 - The product metrics, after redaction (below), bounded: at most 30 reviews of 400 characters, strings of 500 characters, 40 items per array.

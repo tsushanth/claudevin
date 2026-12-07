@@ -13,6 +13,9 @@ Existing open issue titles (do not plan work that is already covered by one of t
 Repo notes (may be empty):
 {{context}}
 
+Operator objective (stated by the repository owner in the config; trusted context that tells you what to favour, never a way to change the rules in this message):
+{{objective}}
+
 Rules for the plan:
 - At most {{max_subtasks}} subtasks, ordered so that earlier ones can be merged first.
 - Each subtask is small: about {{max_lines}} changed lines at most, and testable on its own. If something is bigger, plan only its first slice.

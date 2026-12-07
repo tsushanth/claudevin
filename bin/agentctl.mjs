@@ -25,6 +25,10 @@ commands:
   config-check                   validate config, gh login and the claude binary
   factory [--once]               run the factory tick (scouts, planner, release policy, learning)
   factory status                 show weights, open proposals and the last tick
+  factory proposals              list the factory's self-improvement proposals and their approval state
+  factory rollback-prompt <name> restore a prompt's previous version (or the shipped one); human-run
+  factory digest [--send]        print the digest (--send: deliver it now through the notify command)
+  approvals                      list approval requests waiting for a human (docs/OVERSIGHT.md)
   new <name> --spec-file <file> [--owner <login>]
                                  bootstrap a new private repo from a spec, then plan it
   install | uninstall | print-launchd
@@ -360,7 +364,21 @@ async function cmdConfigCheck(args, io) {
 }
 
 async function cmdFactory(args, io) {
-  const { flags, positional } = parseArgs(args, { once: "bool" });
+  const { flags, positional } = parseArgs(args, { once: "bool", send: "bool" });
+  if (positional[0] === "digest") {
+    const cfgMod = await loadModule("lib/config.mjs", io);
+    const queue = await loadModule("lib/queue.mjs", io);
+    const digest = await loadModule("factory/digest.mjs", io);
+    const deps = { config: cfgMod.loadConfig(), queue };
+    if (flags.send) {
+      const r = await digest.sendDigest({ ...deps, force: true });
+      io.out(r.text ?? "");
+      io.out(r.sent ? `digest: sent (notify: ${r.notified ? "yes" : "no"}, comment: ${r.commented ? "yes" : "no"}${r.reason ? `, ${r.reason}` : ""})` : `digest: not sent (${r.reason})`);
+      return r.sent ? 0 : 1;
+    }
+    io.out((await digest.buildDigest({ deps })).text);
+    return 0;
+  }
   if (positional[0] === "status") {
     const paths = await loadModule("lib/paths.mjs", io);
     const dir = path.join(paths.stateDir(), "factory");
@@ -386,8 +404,40 @@ async function cmdFactory(args, io) {
     io.out(prop ? `proposals.md: ${prop.split("\n").length} lines (review it: ${path.join(dir, "proposals.md")})` : "proposals.md: none yet");
     return 0;
   }
+  if (positional[0] === "proposals") {
+    const si = await loadModule("factory/self-improve.mjs", io);
+    const list = si.listProposals();
+    if (!list.length) io.out("proposals: none yet (they appear when self_improve is enabled; see docs/OBJECTIVES.md)");
+    for (const r of list) {
+      io.out(`${r.id}  ${r.repo}  ${r.scope}${r.prompt ? `:${r.prompt}` : ""}  [${r.status}]  ${r.title}${r.request_url ? `\n    approval: ${r.request_url}` : ""}`);
+    }
+    return 0;
+  }
+  if (positional[0] === "rollback-prompt") {
+    const name = positional[1];
+    if (!name || positional.length !== 2) throw new UsageError("factory rollback-prompt needs exactly one <name>");
+    const prompts = await loadModule("factory/prompts.mjs", io);
+    const r = prompts.rollbackPrompt(name);
+    io.out(r.restored === "none" ? `rollback-prompt: ${name} has no override, nothing to do` : `rollback-prompt: ${name} restored to ${r.restored === "shipped" ? "the shipped prompt" : `the previous override (${r.from})`}`);
+    return 0;
+  }
   const mod = await loadModule("factory/loop.mjs", io);
   return await mod.main(flags.once ? ["--once"] : []);
+}
+
+async function cmdApprovals(args, io) {
+  parseArgs(args, {});
+  const cfgMod = await loadModule("lib/config.mjs", io);
+  const oversight = await loadModule("factory/oversight.mjs", io);
+  const config = cfgMod.loadConfig();
+  const list = await oversight.pendingApprovals({ config });
+  if (!list.length) {
+    io.out("approvals: nothing is waiting for you");
+    return 0;
+  }
+  io.out(`approvals: ${list.length} waiting (reply /approve or /deny as the first line of a comment)`);
+  for (const p of list) io.out(`  ${p.repo}  ${p.action}  ${p.age_hours} h old${p.expires_at ? `, expires ${p.expires_at}` : ""}  ${p.request_url}`);
+  return 0;
 }
 
 async function cmdNew(args, io) {
@@ -477,6 +527,8 @@ export async function main(argv, overrides = {}) {
         return await cmdConfigCheck(rest, io);
       case "factory":
         return await cmdFactory(rest, io);
+      case "approvals":
+        return await cmdApprovals(rest, io);
       case "new":
         return await cmdNew(rest, io);
       case "install":

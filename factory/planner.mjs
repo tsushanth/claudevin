@@ -28,6 +28,8 @@ import { stateDir } from "../lib/paths.mjs";
 import { ghJson, listIssues, getIssue, listPulls } from "../lib/github.mjs";
 import { renderTemplate } from "../knowledge/store.mjs";
 import { planFanout } from "../fanout/fanout.mjs";
+import { loadPrompt } from "./prompts.mjs";
+import { objectiveBrief } from "./objective.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const PROMPT_DIR = path.join(HERE, "prompts");
@@ -304,16 +306,17 @@ export function fenced(text) {
  * @returns {string} raw template text
  */
 export function loadPlannerTemplate() {
-  return fs.readFileSync(path.join(PROMPT_DIR, "planner.md"), "utf8");
+  return loadPrompt("planner"); // the shipped file, or a human-approved override (factory/prompts.mjs)
 }
 
 /**
  * Build the planner prompt. Goals, issue titles and repo notes are untrusted
  * and always appear inside fences.
- * @param {{repo:string, goals:string, goalsFile?:string, context?:string, issueTitles?:string[], retryError?:string}} p
+ * `objective` is the operator's stated objective (objectiveBrief(repoCfg)), our own config text.
+ * @param {{repo:string, goals:string, goalsFile?:string, context?:string, issueTitles?:string[], retryError?:string, objective?:string}} p
  * @returns {string}
  */
-export function buildPlannerPrompt({ repo, goals, goalsFile = "GOALS.md", context = "", issueTitles = [], retryError = "" }) {
+export function buildPlannerPrompt({ repo, goals, goalsFile = "GOALS.md", context = "", issueTitles = [], retryError = "", objective = "" }) {
   const titles = issueTitles.slice(0, 60).map((t) => `- ${cleanLine(t).slice(0, 160)}`);
   return renderTemplate(loadPlannerTemplate(), {
     repo,
@@ -321,6 +324,7 @@ export function buildPlannerPrompt({ repo, goals, goalsFile = "GOALS.md", contex
     goals: fenced(String(goals).slice(0, MAX_GOALS_CHARS)),
     issues: fenced(titles.length ? titles.join("\n") : "(none)"),
     context: fenced(String(context).trim() || "(none)"),
+    objective: String(objective).trim() || "(none)",
     max_subtasks: MAX_SUBTASKS,
     max_lines: MAX_EST_LINES,
     max_acceptance: MAX_ACCEPTANCE,
@@ -573,7 +577,7 @@ export async function planGoals({ repo, repoCfg = {}, deps = {} }) {
         {
           role: "plan",
           cwd: wt.dir,
-          prompt: buildPlannerPrompt({ repo, goals: goals.text, goalsFile, context, issueTitles, retryError: attempt ? lastError : "" }),
+          prompt: buildPlannerPrompt({ repo, goals: goals.text, goalsFile, context, issueTitles, retryError: attempt ? lastError : "", objective: objectiveBrief(repoCfg) }),
           maxTurns: 10,
           timeoutMs: 10 * 60 * 1000,
           allowedTools: PLANNER_TOOLS,

@@ -31,6 +31,18 @@ Files owned by the release side: `factory/policy.mjs`, `factory/release.mjs`, `f
 5. release: `releaseTick(deps)` (the policy gate, see `docs/AUTONOMY.md`)
 6. learn: `computeWeights` then `writeWeights`
 7. weekly retro (the first tick only starts the clock)
+7a. objective (only when a repo has `objective`): record merged objective changes as experiments, snapshot the
+   metric (at most every 6 hours), judge experiments past their horizon (`factory/objective.mjs`,
+   `docs/OBJECTIVES.md`)
+7b. self_improve (only when a repo has `self_improve.enabled`): settle pending prompt proposals, then
+   `proposeImprovements` per repo once per `retro_every_days` (`factory/self-improve.mjs`)
+8. digest: `sendDigest` from `factory/digest.mjs` sends the human digest when `oversight.digest.every_hours` have
+   passed (see `docs/OVERSIGHT.md`)
+
+Before scouts file issues, release merges or deploys, and the worker opens a PR, the oversight gate
+(`factory/oversight.mjs`) decides whether a human must approve first. The release step asks for `merge` (mark
+ready and merge, per head sha) and `deploy` or `release` (the deploy command); `wait` means nothing happens this
+tick. See `docs/OVERSIGHT.md`.
 
 The kill switch is re-checked between steps. A step that throws is logged as a `factory_error` ledger
 event and the next step still runs. `tick` never throws. Scouts and planner are imported lazily, so a
@@ -56,9 +68,14 @@ Each stop is logged as `factory_paused` with the reason (`pause_file` or `quota_
 | `breaker.json` | release | circuit breaker tripped for the repos listed; only a human deleting it re-arms |
 | `tick.lock` | loop | one tick at a time |
 | `loop.json` | loop | planner throttle per repo, last retro time |
-| `weights.json` | learn | `{byScout, byKind, window_days, computed_at}`; scouts read `byScout` |
+| `weights.json` | learn | `{byScout, byKind, byCategory, window_days, computed_at}`; scouts read `byScout`, objective findings also `byCategory` (from `objective_outcome` events, 60 day window) |
 | `proposals.md` | learn | weekly retro text for a human; never applied automatically |
 | `planner.json` | planner | planner state |
+| `digest.json`, `last-digest.txt` | digest | when the last digest went out, and its text |
+| `objective/<repo>.json` | objective | metric snapshots, experiments, seen PRs |
+| `feature-parity/<repo>.json` | feature-parity scout | cooldown, backoff, input hash, feature matrix |
+| `self-improve/proposals.json`, `self-improve/pending/<id>.md` | self-improve | proposals and the approval requests waiting for a human |
+| `prompt-overrides/<name>.md`, `prompt-overrides/history/` | self-improve, after approval | human-approved prompt replacements (sha256 header) and the previous versions for `agentctl factory rollback-prompt` |
 
 The factory never edits `config/repos.json`, its own guardrails, allowlists, deny paths or autonomy level.
 
@@ -66,7 +83,7 @@ The factory never edits `config/repos.json`, its own guardrails, allowlists, den
 
 | Event | Fields (besides `ts`, `repo`) |
 | --- | --- |
-| `release_decision` | `pr_number, head_sha, decision` (`would_merge`, `blocked`, `mark_ready`, `merge`, `aborted_head_changed`), `mode, risk, policy, codes[], reasons[]` |
+| `release_decision` | `pr_number, head_sha, decision` (`would_merge`, `blocked`, `mark_ready`, `merge`, `aborted_head_changed`, `awaiting_approval`, `approval_denied`, `approval_expired`), `mode, risk, policy, codes[], reasons[]` |
 | `release_note` | `pr_number, head_sha` (one note posted per head sha) |
 | `auto_merged` | `pr_number, head_sha, merge_sha, method, policy` |
 | `pr_merged` | the router's fields plus `merge_sha, auto: true` (dashboards count a PR once) |
@@ -76,7 +93,13 @@ The factory never edits `config/repos.json`, its own guardrails, allowlists, den
 | `deploy` | `pr_number, merge_sha, ok, code, command, on_default_branch, tail` or `skipped` |
 | `breaker_tripped` | `prs[]` |
 | `ideas_run` | `ok, cost_usd, turns, ideas_returned, ideas_accepted` (one per research step of the `ideas` scout; counts toward the daily run cap) |
+| `objective_metric`, `objective_change_recorded`, `objective_change_unmeasured`, `objective_outcome` | metric reading; an experiment started; a merge beyond the experiment cap; a verdict (`win`, `loss`, `inconclusive`) with category and delta (see `docs/OBJECTIVES.md`) |
+| `feature_parity_run`, `self_improve_run`, `self_improve_proposed`, `prompt_override_installed` | one research step of the parity scout; a retro run; a proposal written or put to approval; an approved prompt override written |
 | `factory_paused`, `factory_error`, `factory_tick`, `factory_notify`, `retro_written` | small bookkeeping events |
+| `approval_requested`, `approval_granted`, `approval_denied`, `approval_expired` | `repo, action, ref, request_id, request_number, request_url` (see `docs/OVERSIGHT.md`) |
+| `approval_renewed`, `approval_ignored`, `action_informed`, `digest_sent` | renewal after a timeout, an answer that did not count (`why`), a notice sent, a digest sent |
+| `batch_proposed`, `batch_resolved` | approve_all: issues held for one batched approval, and how it ended |
+| `deploy_pending`, `deploy_dropped` | a deploy waiting for approval, and one that was denied or expired |
 
 ## Learning: the event join
 

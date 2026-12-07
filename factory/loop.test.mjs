@@ -23,6 +23,7 @@ function fakes(over = {}) {
     runScouts: async () => (calls.push("scouts"), { created: [], skipped: [] }),
     planGoals: async ({ repo }) => (calls.push(`plan:${repo}`), { epic_number: null, notes: "none" }),
     releaseTick: async () => (calls.push("release"), { actions: [] }),
+    sendDigest: async () => ({ sent: false, reason: "stubbed" }),
     queue: { list: () => [] },
     ...over,
   };
@@ -36,7 +37,7 @@ test("tick runs scouts, planner per repo, release, learn in order and writes wei
     const { deps, calls } = fakes();
     const s = await tick(deps);
     assert.deepEqual(calls, ["scouts", "plan:octo/app", "plan:octo/other", "release"]);
-    assert.deepEqual(s.ran, ["scouts", "planner", "release", "learn", "retro"]);
+    assert.deepEqual(s.ran, ["scouts", "planner", "release", "learn", "retro", "digest"]);
     assert.deepEqual(s.errors, []);
     assert.ok(fs.existsSync(weightsFile()));
     assert.equal(s.planned.length, 2);
@@ -266,6 +267,36 @@ test("createMakeWorktree makes a detached worktree of a branch or a sha from a l
     await assert.rejects(() => make("octo/app", { ref: "a/../b" }), /unsafe ref/);
   } finally {
     fs.rmSync(src, { recursive: true, force: true });
+    st.cleanup();
+  }
+});
+
+test("digest step: runs last, gets the tick's deps, and an error becomes a factory_error without stopping anything", async () => {
+  const st = useTempState();
+  try {
+    const seen = [];
+    const ok = fakes({ sendDigest: async (d) => (seen.push(Object.keys(d).includes("config") && typeof d.now === "function"), { sent: true }) });
+    const s = await tick(ok.deps);
+    assert.equal(s.ran.at(-1), "digest");
+    assert.deepEqual(seen, [true]);
+    assert.deepEqual(s.digest, { sent: true, reason: null });
+    assert.deepEqual(s.errors, []);
+
+    const bad = fakes({ sendDigest: async () => ({ sent: false, reason: "error: boom" }) });
+    const s2 = await tick(bad.deps);
+    assert.equal(s2.errors.length, 1);
+    assert.equal(s2.errors[0].step, "digest");
+    assert.ok(events("factory_error").some((e) => e.step === "digest" && /boom/.test(e.message)));
+    assert.ok(s2.ran.includes("release") && s2.ran.includes("learn"));
+
+    const thrown = fakes({ sendDigest: async () => { throw new Error("kaput"); } });
+    const s3 = await tick(thrown.deps);
+    assert.equal(s3.errors.at(-1).step, "digest");
+    assert.ok(!s3.ran.includes("digest"));
+
+    const quiet = fakes({ sendDigest: async () => ({ sent: false, reason: "not_due" }) });
+    assert.deepEqual((await tick(quiet.deps)).errors, []);
+  } finally {
     st.cleanup();
   }
 });

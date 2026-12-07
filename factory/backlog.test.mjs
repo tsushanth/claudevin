@@ -12,6 +12,7 @@ import { setQuotaPause } from "../lib/guard.mjs";
 import { runScouts, markerFor, parseMarker, readWeights, makeScoutWorktree } from "./backlog.mjs";
 import { INJECTION, fakeRun } from "./scouts/testkit.mjs";
 import * as errorFeed from "./scouts/error-feed.mjs";
+import { fakeIssuesGh } from "./oversight-testkit.mjs";
 
 const REPO = "acme/widgets";
 const NOW = Date.parse("2026-12-07T12:00:00Z");
@@ -324,4 +325,57 @@ test("makeScoutWorktree: detached worktree of origin/<ref> from a local remote, 
   await wt.cleanup();
   assert.equal(fs.existsSync(wt.dir), false);
   await assert.rejects(makeScoutWorktree(REPO, { ref: "nope" }, { workDir: work, remoteUrl: () => src }), /rev-parse failed/);
+});
+
+// ---------------------------------------------------------------- oversight approve_all (docs/OVERSIGHT.md)
+
+test("approve_all: filed issues are held with awaiting-approval and ONE batch request lists them; approval releases them", async () => {
+  const w = fakeIssuesGh({ repo: REPO, clock: NOW });
+  const cfg = mkConfig();
+  cfg.repos[REPO].oversight = { mode: "approve_all" };
+  const opts = base({ config: cfg, gh: w.gh, scouts: registryOf(scout("alpha", [finding("aaaaaa111111"), finding("bbbbbb222222")])) });
+  const res = await runScouts(opts);
+  assert.equal(res.created.length, 2);
+  const [a, b] = res.created.map((c) => c.number);
+  for (const n of [a, b]) {
+    assert.ok(w.labelsOf(n).includes("awaiting-approval"), "held");
+    assert.ok(w.labelsOf(n).includes("claude-agent"), "still carries the agent label");
+  }
+  const requests = w.issues.filter((i) => i.labels.some((l) => l.name === "claudevin-approval"));
+  assert.equal(requests.length, 1, "one batched request, not one per issue");
+  assert.match(requests[0].body, new RegExp(`#${a} Fix thing aaaaaa111111`));
+  assert.match(requests[0].body, new RegExp(`#${b} Fix thing bbbbbb222222`));
+  assert.match(requests[0].body, /### Details \(untrusted text, shown as data\)\n\n```text/);
+  assert.equal(res.batches.length, 1);
+  assert.deepEqual(res.batches[0].issues, [a, b]);
+  assert.equal(ledger.readEvents({ type: "batch_proposed" }).length, 1);
+  assert.equal(ledger.readEvents({ type: "approval_requested" }).length, 1);
+
+  // Next tick: still waiting, nothing new filed or proposed.
+  const again = await runScouts(opts);
+  assert.equal(again.created.length, 0);
+  assert.equal(w.issues.filter((i) => i.labels.some((l) => l.name === "claudevin-approval")).length, 1);
+  assert.ok(w.labelsOf(a).includes("awaiting-approval"));
+
+  // The approver says yes: the next tick releases both issues.
+  w.clock += 3600_000;
+  w.addComment(requests[0].number, "alice", "/approve");
+  await runScouts(opts);
+  assert.ok(!w.labelsOf(a).includes("awaiting-approval"));
+  assert.ok(!w.labelsOf(b).includes("awaiting-approval"));
+  assert.ok(w.labelsOf(a).includes("claude-agent"));
+  assert.equal(ledger.readEvents({ type: "batch_resolved" }).length, 1);
+});
+
+test("other modes are unchanged: no awaiting-approval label and no approval request", async () => {
+  for (const mode of ["approve_key_actions", "info_only"]) {
+    const w = fakeIssuesGh({ repo: REPO, clock: NOW });
+    const cfg = mkConfig();
+    cfg.repos[REPO].oversight = { mode };
+    const res = await runScouts(base({ config: cfg, gh: w.gh, scouts: registryOf(scout("alpha", [finding("aaaaaa111111")])) }));
+    assert.equal(res.created.length, 1);
+    assert.deepEqual(w.labelsOf(res.created[0].number), ["claude-agent", "factory", "factory:alpha"]);
+    assert.equal(w.issues.filter((i) => i.labels.some((l) => l.name === "claudevin-approval")).length, 0);
+    assert.equal(res.batches, undefined);
+  }
 });

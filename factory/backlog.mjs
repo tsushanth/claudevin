@@ -14,6 +14,8 @@ import { run as realRun } from "../lib/exec.mjs";
 import { ensureDirs, repoSlug, stateDir } from "../lib/paths.mjs";
 import { loadScouts, scouts as registry } from "./scouts/index.mjs";
 import { nowMs, scoutsCfg, redactSecrets, safeTitle } from "./scouts/common.mjs";
+import { experimentCapReached } from "./objective.mjs";
+import { resolveOversight, proposeBatch, resolveBatches, AWAITING_LABEL } from "./oversight.mjs";
 
 export const MARKER_PREFIX = "claudevin:scout:";
 const MARKER_RE = /^<!-- claudevin:scout:([a-z0-9-]+):([A-Za-z0-9]+) -->$/;
@@ -109,7 +111,7 @@ export async function makeScoutWorktree(repo, { ref = "main" } = {}, deps = {}) 
   };
 }
 
-const LABEL_COLORS = { factory: "5319e7", "claude-agent": "0e8a16" };
+const LABEL_COLORS = { factory: "5319e7", "claude-agent": "0e8a16", [AWAITING_LABEL]: "fbca04" };
 
 async function ensureLabels(repo, labels, gh) {
   for (const name of labels) {
@@ -218,6 +220,8 @@ export async function runScouts(deps = {}) {
   };
   const result = { created: [], skipped: [] };
   const weights = readWeights();
+  // Oversight (docs/OVERSIGHT.md): approve_all holds what the factory files until a human approves the batch.
+  const oversightDeps = { gh, ledger: d.ledger, run: d.run, now: () => now, config };
 
   const stopReason = async () => {
     const p = await isPaused();
@@ -231,6 +235,12 @@ export async function runScouts(deps = {}) {
   for (const repo of Object.keys(config.repos || {})) {
     const repoCfg = repoConfig(config, repo);
     if (!repoCfg) continue;
+    try {
+      // Settle batches proposed on earlier ticks (release the approved ones, close the denied or expired).
+      await resolveBatches({ repo, config, deps: oversightDeps });
+    } catch (err) {
+      result.skipped.push({ reason: "batch_resolve_error", repo, error: String(err && err.message ? err.message : err).slice(0, 200) });
+    }
     const names = scoutsCfg(repoCfg).enabled;
     if (!Array.isArray(names) || !names.length) continue;
 
@@ -305,6 +315,9 @@ export async function runScouts(deps = {}) {
       // File the best ones.
       const labelBase = repoCfg.label || "claude-agent";
       const ensured = new Set();
+      let objectiveFiled = 0; // objective-tagged issues filed this tick count toward the experiment cap
+      const hold = resolveOversight(config, repo).mode === "approve_all";
+      const held = [];
       for (const f of findings) {
         if (result.created.length >= factory.max_new_issues_per_tick) {
           result.skipped.push({ reason: "tick_issue_cap", repo, scout: f.scout, key: f.key });
@@ -315,10 +328,16 @@ export async function runScouts(deps = {}) {
           result.skipped.push({ ...again, repo, scout: f.scout, key: f.key });
           continue;
         }
+        // Objective-tagged findings (ideas / feature-parity under a stated objective) wait while the repo
+        // already has max_active_experiments running: overlapping changes make results unreadable.
+        if (f.objective && experimentCapReached(repo, repoCfg, { pending: objectiveFiled })) {
+          result.skipped.push({ reason: "experiment_cap", repo, scout: f.scout, key: f.key });
+          continue;
+        }
         const extra = (Array.isArray(f.labels) ? f.labels : [])
           .map((l) => safeTitle(l, 50))
           .filter((l) => l && !DECLINE_LABELS.includes(l));
-        const labels = [...new Set([labelBase, "factory", `factory:${f.scout}`, ...extra])];
+        const labels = [...new Set([labelBase, "factory", `factory:${f.scout}`, ...extra, ...(hold ? [AWAITING_LABEL] : [])])];
         await ensureLabels(repo, labels.filter((l) => !ensured.has(l)), gh);
         for (const l of labels) ensured.add(l);
 
@@ -331,10 +350,21 @@ export async function runScouts(deps = {}) {
           const issue = await ghJson(args, ghDeps);
           const number = Number(issue && issue.number);
           if (!Number.isInteger(number) || number <= 0) throw new Error("issue created but no number returned");
-          led.appendEvent({ type: "scout_issue_created", repo, scout: f.scout, key: f.key, issue_number: number, severity: f.severity });
+          led.appendEvent({ type: "scout_issue_created", repo, scout: f.scout, key: f.key, issue_number: number, severity: f.severity, ...(f.objective ? { objective: true, category: typeof f.category === "string" ? f.category : "other" } : {}) });
+          if (f.objective) objectiveFiled++;
           result.created.push({ repo, number, scout: f.scout, key: f.key });
+          if (hold) held.push({ number, title, body: bodyText });
         } catch (err) {
           result.skipped.push({ reason: "create_failed", repo, scout: f.scout, key: f.key, error: String(err && err.message ? err.message : err).slice(0, 300) });
+        }
+      }
+      // approve_all: ONE approval request for everything filed this tick (titles listed, bodies fenced).
+      if (held.length) {
+        try {
+          const ask = await proposeBatch({ repo, config, issues: held, deps: oversightDeps });
+          (result.batches ??= []).push({ repo, issues: held.map((h) => h.number), request_url: ask?.request_url ?? null, decision: ask?.decision ?? null });
+        } catch (err) {
+          result.skipped.push({ reason: "approval_request_failed", repo, error: String(err && err.message ? err.message : err).slice(0, 200) });
         }
       }
     } catch (err) {

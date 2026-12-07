@@ -118,6 +118,14 @@ branch. After a deploy the `deploy` ledger event records the merge sha and the o
 timeout; the command gets the normal environment because deploys need credentials, so keep it to a
 script you trust). Record the main sha and release id in your own deploy notes.
 
+## Oversight (who must say yes)
+
+Autonomy is what the policy may do; `oversight` (see [OVERSIGHT.md](OVERSIGHT.md)) is whether a person must approve
+it first. With the default mode `approve_key_actions`, even a PR that passes every gate waits for an `/approve`
+comment on an approval issue before it is marked ready and merged, and a deploy command waits for its own
+approval. `info_only` keeps the old behaviour (act, then tell you). Changes to the factory itself and to restricted
+areas always wait. Raising autonomy is a config edit by a human; no code does it.
+
 ## Never
 
 The factory never edits `config/repos.json`, never changes its own guardrails, allowlists, deny paths or

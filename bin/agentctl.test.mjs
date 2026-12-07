@@ -229,3 +229,34 @@ test("install, uninstall and print-launchd pass the right flag", async () => {
 test("usage text is ASCII", () => {
   assert.ok(/^[\x20-\x7e\n]*$/.test(USAGE));
 });
+
+test("approvals lists pending approval requests; factory digest prints and --send delivers", async () => {
+  const seen = [];
+  const load = async (rel) => {
+    seen.push(rel);
+    if (rel === "lib/config.mjs") return { loadConfig: () => ({ cfg: true }) };
+    if (rel === "lib/queue.mjs") return { list: () => [] };
+    if (rel === "factory/oversight.mjs") {
+      return { pendingApprovals: async ({ config }) => (config.cfg ? [{ repo: REPO, action: "merge", age_hours: 2, request_url: "https://github.com/your-org/your-repo/issues/5", expires_at: "2026-12-10T00:00:00.000Z" }] : []) };
+    }
+    if (rel === "factory/digest.mjs") {
+      return {
+        buildDigest: async ({ deps }) => ({ text: `digest text ${deps.config.cfg}\n` }),
+        sendDigest: async ({ force }) => ({ sent: force === true, notified: true, commented: false, text: "sent text\n" }),
+      };
+    }
+    throw new Error("unexpected " + rel);
+  };
+  const c = capture({ load });
+  assert.equal(await main(["approvals"], c.io), 0);
+  const text = c.out.join("\n");
+  assert.match(text, /1 waiting/);
+  assert.match(text, /your-org\/your-repo {2}merge {2}2 h old, expires 2026-12-10/);
+  assert.match(text, /issues\/5/);
+  const d = capture({ load });
+  assert.equal(await main(["factory", "digest"], d.io), 0);
+  assert.match(d.out.join("\n"), /digest text true/);
+  const e = capture({ load });
+  assert.equal(await main(["factory", "digest", "--send"], e.io), 0);
+  assert.match(e.out.join("\n"), /digest: sent \(notify: yes, comment: no\)/);
+});

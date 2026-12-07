@@ -382,3 +382,22 @@ test("a gh failure in one repo is reported and does not crash the poll", async (
   assert.deepEqual(reasons(r), ["error"]);
   void w;
 });
+
+test("an issue carrying awaiting-approval is skipped (reason awaiting_approval) until the label is removed", async () => {
+  const w = world();
+  addIssue(w, { n: 1 });
+  w.issues[0].labels.push({ name: "awaiting-approval" });
+  const cfg = mkConfig();
+  const r1 = await poll(w, cfg);
+  assert.deepEqual(r1.enqueued, []);
+  assert.deepEqual(r1.skipped.filter((s) => s.reason === "awaiting_approval"), [{ reason: "awaiting_approval", repo: REPO, number: 1 }]);
+  assert.equal(tasks().length, 0);
+  assert.ok(!w.calls.some((c) => c.includes("/issues/1/events")), "no further look at the issue");
+
+  // A human approved: the label is gone and the issue was touched.
+  w.issues[0].labels = [{ name: "claude-agent" }];
+  w.issues[0].updated_at = "2026-12-08T09:50:00Z";
+  const r2 = await poll(w, cfg);
+  assert.equal(r2.enqueued.length, 1);
+  assert.equal(tasks()[0].source.number, 1);
+});

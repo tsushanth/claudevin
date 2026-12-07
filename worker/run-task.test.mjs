@@ -339,3 +339,30 @@ test("no hold labels on the issue means no labels added", async () => {
   assert.equal(res.outcome, "pr_opened", res.notes);
   assert.deepEqual(d.github.calls.labels, []);
 });
+
+test("oversight approve_all: an issue still labelled awaiting-approval is not worked on", async () => {
+  const d = deps({ config: makeConfig({ oversight: { mode: "approve_all" } }), github: fakeGithub(["claude-agent", "awaiting-approval"]) });
+  const res = await runTask(makeTask(), d);
+  assert.equal(res.outcome, "rejected");
+  assert.equal(res.reject_reason, "awaiting_approval");
+  assert.equal(d.runClaude.calls.length, 0, "the model never ran");
+  assert.deepEqual(d.github.calls.pulls, []);
+});
+
+test("oversight approve_all: an approved issue is worked on, the PR is still a draft, and the human is informed", async () => {
+  const d = deps({ config: makeConfig({ oversight: { mode: "approve_all" } }), github: fakeGithub(["claude-agent"]) });
+  const res = await runTask(makeTask(), d);
+  assert.equal(res.outcome, "pr_opened");
+  assert.equal(d.github.calls.pulls.length, 1);
+  const informed = readEvents({ type: "action_informed" });
+  assert.equal(informed.length, 1);
+  assert.equal(informed[0].action, "open_pr");
+  assert.equal(informed[0].repo, REPO);
+});
+
+test("oversight default mode: no label check and no notices for opening a draft PR", async () => {
+  const d = deps({ github: { ...fakeGithub(["awaiting-approval"]) } });
+  const res = await runTask(makeTask(), d);
+  assert.equal(res.outcome, "pr_opened");
+  assert.equal(readEvents({ type: "action_informed" }).length, 0);
+});

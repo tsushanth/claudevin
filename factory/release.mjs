@@ -27,7 +27,9 @@ import {
   parseTestsMarker,
   pickHarnessReview,
   hasChangesRequested,
+  classifyChange,
 } from "./policy.mjs";
+import { gate as oversightGate, resolveOversight, requiresApproval, DENIED_LABEL } from "./oversight.mjs";
 
 /** Every comment the harness posts starts with this line (the router ignores such comments). */
 export const NOTE_MARKER = "<!-- claudevin:note -->";
@@ -107,6 +109,9 @@ export function resolveReleaseDeps(deps = {}) {
   d.deployTimeoutMs ??= DEPLOY_TIMEOUT_MS;
   d.ghDeps = { gh: d.gh };
   d.nowDate = () => toDate(d.now);
+  // Oversight (docs/OVERSIGHT.md): `d.gate` is factory/oversight.mjs gate(); tests may replace it.
+  d.gate ??= oversightGate;
+  d.oversightDeps = { gh: d.gh, ledger: d.ledger, run: d.run, now: d.nowDate, config: d.config };
   return d;
 }
 
@@ -301,7 +306,7 @@ async function mergePull(repo, number, { sha, method }, d) {
 
 // ------------------------------------------------------------------ notes
 
-function buildNote({ sha, verdict, risk, wouldMerge, breaker }) {
+function buildNote({ sha, verdict, risk, wouldMerge, breaker, approval }) {
   const lines = [NOTE_MARKER, `<!-- claudevin:release sha=${sha} -->`];
   lines.push(`Release policy check for ${sha.slice(0, 10)} (policy ${POLICY_ID}). Autonomy is draft_only${breaker ? " (the circuit breaker is tripped)" : ""}, so nothing was merged, marked ready or deployed.`);
   lines.push("");
@@ -310,6 +315,11 @@ function buildNote({ sha, verdict, risk, wouldMerge, breaker }) {
   } else {
     lines.push("Under this policy the PR would NOT be auto-merged. Reasons:");
     for (const r of verdict.reasons.filter((x) => !/^autonomy is/.test(x))) lines.push(`- ${cleanText(r)}`);
+  }
+  if (wouldMerge && approval) {
+    lines.push("", approval.required
+      ? `Oversight: merging this would also need a human's /approve first (${cleanText(approval.why, 160)}).`
+      : `Oversight: merging this would not need a separate approval (${cleanText(approval.why, 160)}).`);
   }
   lines.push("", "A human decides whether to merge this pull request.");
   return lines.join("\n");
@@ -410,6 +420,64 @@ async function runDeploy(repo, repoCfg, prNumber, mergeSha, wt, d) {
   return ok;
 }
 
+/** Oversight gate for the deploy command: action "release" for a store release, otherwise "deploy". */
+function askDeploy(repo, repoCfg, prNumber, mergeSha, d) {
+  const action = repoCfg.release.store_release ? "release" : "deploy";
+  return d.gate({
+    action,
+    repo,
+    repoCfg,
+    config: d.config,
+    ref: `deploy@${mergeSha}`,
+    summary: `Run the ${action} command (${repoCfg.release.deploy_command[0]}) for ${repo} at merge commit ${mergeSha.slice(0, 10)} (pull request #${prNumber}). The post-merge check passed.`,
+    risk: action === "release" ? "ships to an app store; hard to take back" : "changes what runs in production",
+    deps: d.oversightDeps,
+  });
+}
+
+/** A deploy that is not approved (yet): leave a decision note once, and remember it so a later tick can retry. */
+function noteDeployWaiting(repo, prNumber, mergeSha, ask, d, actions) {
+  const type = ask.decision === "wait" ? "deploy_pending" : "deploy_dropped";
+  actions.push({ repo, pr_number: prNumber, action: ask.decision === "wait" ? "deploy_awaiting_approval" : `deploy_${ask.decision}`, request_url: ask.request_url ?? null });
+  try {
+    const seen = d.ledger.readEvents({ repo, type }).some((e) => e.merge_sha === mergeSha);
+    if (!seen) d.ledger.appendEvent({ type, repo, pr_number: prNumber, merge_sha: mergeSha, decision: ask.decision, reason: cleanText(ask.reason, 200), request_url: ask.request_url ?? null });
+  } catch {
+    /* best effort */
+  }
+}
+
+/** Deploys that were waiting for approval on an earlier tick: ask again (read the answer) and run or drop them. */
+async function retryPendingDeploys(repo, repoCfg, d, actions) {
+  const events = d.ledger.readEvents({ repo, since: new Date(d.nowDate().getTime() - DECISION_MEMORY_MS) });
+  const settled = new Set(events.filter((e) => e.type === "deploy" || e.type === "deploy_dropped").map((e) => e.merge_sha));
+  const seen = new Set();
+  for (const p of events.filter((e) => e.type === "deploy_pending")) {
+    if (settled.has(p.merge_sha) || seen.has(p.merge_sha) || !HEX40.test(String(p.merge_sha))) continue;
+    seen.add(p.merge_sha);
+    const ask = await askDeploy(repo, repoCfg, p.pr_number, p.merge_sha, d);
+    if (ask.decision === "wait") continue;
+    if (ask.decision !== "proceed") {
+      noteDeployWaiting(repo, p.pr_number, p.merge_sha, ask, d, actions);
+      continue;
+    }
+    const s = factoryPaused(d);
+    if (s.paused) return logPaused(d, "release_deploy", s);
+    let wt = null;
+    try {
+      wt = await d.makeWorktree(repo, { ref: p.merge_sha });
+      const done = await runDeploy(repo, repoCfg, p.pr_number, p.merge_sha, wt, d);
+      actions.push({ repo, pr_number: p.pr_number, action: done === true ? "deployed" : "deploy_skipped_or_failed" });
+    } finally {
+      try {
+        await wt?.cleanup?.();
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+}
+
 async function postMerge(repo, repoCfg, pr, mergeSha, d, actions) {
   const check = await runPostMergeChecks(repo, repoCfg, pr.number, mergeSha, d);
   try {
@@ -427,8 +495,13 @@ async function postMerge(repo, repoCfg, pr, mergeSha, d, actions) {
         }
       }
     } else if (check.ok === true && repoCfg.release.deploy_command && repoCfg.autonomy === "auto_merge_low_risk" && !breakerTrippedFor(repo)) {
-      const done = await runDeploy(repo, repoCfg, pr.number, mergeSha, check.wt, d);
-      actions.push({ repo, pr_number: pr.number, action: done === true ? "deployed" : "deploy_skipped_or_failed" });
+      const ask = await askDeploy(repo, repoCfg, pr.number, mergeSha, d);
+      if (ask.decision === "proceed") {
+        const done = await runDeploy(repo, repoCfg, pr.number, mergeSha, check.wt, d);
+        actions.push({ repo, pr_number: pr.number, action: done === true ? "deployed" : "deploy_skipped_or_failed" });
+      } else {
+        noteDeployWaiting(repo, pr.number, mergeSha, ask, d, actions);
+      }
     }
   } finally {
     try {
@@ -526,6 +599,13 @@ async function releaseRepo(repo, repoCfg, d, { actions, memory, logError }) {
     logError("detect_reverts", repo, err);
   }
   let breaker = await checkBreaker(repo, d);
+  if (!breaker && repoCfg.autonomy === "auto_merge_low_risk" && repoCfg.release.deploy_command) {
+    try {
+      await retryPendingDeploys(repo, repoCfg, d, actions);
+    } catch (err) {
+      logError("retry_deploys", repo, err);
+    }
+  }
   const open = (await d.github.listPulls(repo, { state: "open" }, d.ghDeps)) || [];
   let mergedThisTick = false;
   let seen = 0;
@@ -576,6 +656,8 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
     now: d.nowDate(),
   });
 
+  // Oversight category of this change: touching the factory itself or a restricted area always needs a human.
+  const change = classifyChange({ labels: pr.labels, files, risk, title: pr.title });
   const policyOnly = verdict.codes.filter((c) => c !== "autonomy_draft_only" && c !== "breaker_tripped");
   const record = (decision, extra = {}) => {
     const key = `${repo}#${number}@${sha}|${decision}|${verdict.codes.join(",")}`;
@@ -601,7 +683,8 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   if (effective !== "auto_merge_low_risk") {
     const would = policyOnly.length === 0;
     record(would ? "would_merge" : "blocked");
-    if (policyOnly.every((c) => !TRANSIENT_CODES.has(c))) await postNoteOnce(repo, number, sha, d, { verdict, risk, wouldMerge: would, breaker });
+    const approval = requiresApproval({ action: "merge", category: change.category, oversight: resolveOversight(d.config, repo) });
+    if (policyOnly.every((c) => !TRANSIENT_CODES.has(c))) await postNoteOnce(repo, number, sha, d, { verdict, risk, wouldMerge: would, breaker, approval });
     actions.push({ repo, pr_number: number, action: would ? "would_merge" : "blocked", codes: verdict.codes });
     return {};
   }
@@ -616,6 +699,36 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
     return {};
   }
 
+  // Oversight: a human may have to say yes before anything below changes GitHub (mark ready and merge are
+  // one request, bound to this head sha). `wait` does nothing this tick; `denied` labels the PR and this
+  // sha is never retried; `expired` drops the action (on_timeout skip) or asks again (ask_again).
+  const ask = await d.gate({
+    action: "merge",
+    category: change.category,
+    repo,
+    repoCfg,
+    config: d.config,
+    ref: `pr#${number}@${sha}`,
+    summary: `Merge pull request #${number} "${cleanText(pr.title, 80)}" at ${sha.slice(0, 10)} into ${repoCfg.default_branch} (${repoCfg.release.merge_method}). It passed every release policy gate.`,
+    risk: `${risk.risk}${change.category ? `; category ${change.category}: ${change.reasons.join("; ")}` : ""}`,
+    details: { links: [pr.html_url].filter(Boolean) },
+    deps: d.oversightDeps,
+  });
+  if (ask.decision !== "proceed") {
+    const decision = { wait: "awaiting_approval", denied: "approval_denied", expired: "approval_expired" }[ask.decision] || "awaiting_approval";
+    record(decision, { approval: cleanText(ask.reason, 200), request_url: ask.request_url ?? null });
+    actions.push({ repo, pr_number: number, action: decision, request_url: ask.request_url ?? null });
+    if (ask.decision === "denied" && !(pr.labels || []).some((l) => String(l?.name ?? l).toLowerCase() === DENIED_LABEL)) {
+      try {
+        await d.github.addLabel(repo, number, DENIED_LABEL, d.ghDeps);
+      } catch {
+        /* the ledger has the denial */
+      }
+    }
+    return {};
+  }
+  const approval = cleanText(ask.reason, 100);
+
   // Everything below changes GitHub state. Re-check the kill switch right before each change.
   const stop = () => {
     const s = factoryPaused(d);
@@ -626,7 +739,7 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   if (pr.draft) {
     if (stop()) return {};
     const res = await (d.markReady ?? markReady)(repo, number, d.ghDeps);
-    record("mark_ready", { ok: res.ok });
+    record("mark_ready", { ok: res.ok, approval });
     actions.push({ repo, pr_number: number, action: res.ok ? "marked_ready" : "mark_ready_failed" });
     // The merge happens on a later tick against fresh data: marking ready can start CI that did
     // not run on the draft, and the settle gate in the policy holds the merge until it has.
@@ -640,7 +753,7 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
     actions.push({ repo, pr_number: number, action: "aborted_head_changed" });
     return {};
   }
-  record("merge");
+  record("merge", { approval });
   let res;
   try {
     res = await mergePull(repo, number, { sha, method: repoCfg.release.merge_method }, d);

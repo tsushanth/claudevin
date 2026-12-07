@@ -19,6 +19,7 @@ makes are new issues, best-effort labels and ledger events.
 | `todo-debt` | TODO/FIXME/HACK comments older than 90 days by `git blame` | file, top 5 | 1-2 |
 | `error-feed` | a JSON feed of recurring errors | feed entry above a count threshold, top 5 | 1-5 by count |
 | `ideas` | product metrics and competitor information, one model research step per refresh (see `docs/IDEAS.md`) | improvement idea, top `max_ideas` (default 3) | 1-5 by impact x confidence |
+| `feature-parity` | the `objective.benchmark` app (store page, changelog, your snapshot command) against this repo's code, one model research step per refresh (see `docs/OBJECTIVES.md`) | missing benchmark feature, top 3 per run | 1-5 by value x confidence |
 
 Notes on behaviour:
 
@@ -40,7 +41,7 @@ Per repo in `config/repos.json`:
 
 ```json
 "scouts": {
-  "enabled": ["failing-tests", "ci-failures", "deps", "coverage-gaps", "todo-debt", "error-feed", "ideas"],
+  "enabled": ["failing-tests", "ci-failures", "deps", "coverage-gaps", "todo-debt", "error-feed", "ideas", "feature-parity"],
   "max_issue_title": 120,
   "error_feed": { "url": "https://errors.example.com/feed.json", "header_env": "ERROR_FEED_AUTH", "min_count": 10 }
 }
@@ -49,6 +50,11 @@ Per repo in `config/repos.json`:
 `ideas` is configured under `scouts.ideas` (metrics command, competitors, limits); see `docs/IDEAS.md`.
 Unlike the other scouts it calls a model (role `research`), so it has its own cooldown (`min_days_between_runs`),
 input hash and ledger event `ideas_run`.
+
+`feature-parity` needs `objective.goal: "feature_parity"` and `objective.benchmark` on the repo; it runs at most weekly,
+and shares the daily model-run cap with `ideas`. Its state is `<state>/factory/feature-parity/<repo>.json`, its ledger
+event `feature_parity_run`. When an `objective` is set, findings from `ideas` and `feature-parity` are tagged as
+objective findings (category weights apply, experiment cap applies); see `docs/OBJECTIVES.md`.
 
 Optional tuning keys inside `scouts`: `test_timeout_ms` (default 900000),
 `coverage_max_files` (5), `todo_min_age_days` (90).

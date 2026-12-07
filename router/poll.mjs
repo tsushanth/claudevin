@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { isoWeekKey, shouldRunWeekly } from "./schedules.mjs";
 
+/** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
+const AWAITING_LABEL = "awaiting-approval";
 /** Marker the reviewer includes in every review body it posts. */
 export const REVIEW_MARKER = "<!-- claudevin:review -->";
 /** Any comment or review body starting a marker with this prefix came from the harness. */
@@ -174,6 +176,11 @@ async function pollIssues(ctx, repo, rc, rs, result) {
     if (issue.pull_request) continue;
     const n = issue.number;
     const ref = { repo, number: n };
+    // Issues the factory filed in approve_all mode wait for a human's approval (docs/OVERSIGHT.md).
+    if ((issue.labels || []).some((l) => String(typeof l === "string" ? l : l?.name).toLowerCase() === AWAITING_LABEL)) {
+      result.skipped.push({ reason: "awaiting_approval", ...ref });
+      continue;
+    }
     const events = await ctx.api(`repos/${repo}/issues/${n}/events?per_page=100`);
     const labeled = (Array.isArray(events) ? events : []).filter(
       (e) => e.event === "labeled" && String(e.label?.name || "").toLowerCase() === String(rc.label || "").toLowerCase(),

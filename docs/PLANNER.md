@@ -42,6 +42,10 @@ Rules: at most 6 subtasks; title at most 120 chars and unique (case-insensitive)
 
 GOALS.md, issue titles and the repo notes are untrusted data. The prompt says so, and each one appears only inside a markdown fence that is longer than any backtick run inside the text. The planner has no Bash, no edit tools and no network. Even so, the plan it writes ends up in issues that the worker later reads, so keep the goals file protected like code (review changes to it) and keep `allowed_actors` tight.
 
+### Objective and prompt overrides
+
+When the repo has an `objective`, its goal and statement are passed to the planner as an "Operator objective" paragraph (the `{{objective}}` placeholder; "(none)" otherwise) so the plan favours work that serves it. The prompt template is loaded with `loadPrompt("planner")`: an approved override in `<state>/factory/prompt-overrides/planner.md` wins over `factory/prompts/planner.md` when its sha256 header matches. See `docs/OBJECTIVES.md`.
+
 ### State and ledger
 
 `<state>/factory/planner.json`, written atomically:

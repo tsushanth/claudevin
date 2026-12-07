@@ -3,6 +3,7 @@
 // clock (the caller passes `now`). Every gate is checked and every failing gate is reported,
 // so a single failing gate is enough to block and the reasons are complete.
 import { checkPaths } from "../lib/guard.mjs";
+import { restrictedAreas } from "./scouts/ideas.mjs";
 
 /** Identifier written into notes and ledger events so a decision can be traced to a policy version. */
 export const POLICY_ID = "auto_merge_low_risk/v1";
@@ -324,3 +325,41 @@ export function mayAutoMerge(input = {}) {
 
 /** Codes that only mean "not yet": the answer may change without anyone editing anything. */
 export const TRANSIENT_CODES = new Set(["no_review", "stale_review", "checks_pending", "recently_updated", "checks_unavailable"]);
+
+// ------------------------------------------------------------------ change categories (oversight)
+
+/** Labels that mark a change as needing the owner (the ideas scout sets these on restricted ideas). */
+export const OWNER_LABELS = [...HOLD_LABELS, "needs-owner"];
+/**
+ * Paths that make up the factory itself: its prompts, rules, allowlists, deny paths, config, scout and
+ * policy code. A change touching one is a `self_change` (docs/OVERSIGHT.md, hard floor).
+ */
+export const SELF_CHANGE_GLOBS = [
+  "factory/**", "config/**", "knowledge/prompts/**", "lib/guard.*", "lib/config.*", "lib/overrides.*", "worker/sandbox-settings.*", "**/repos.json",
+];
+
+const labelName = (l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase();
+
+/**
+ * Pure: which oversight category does a change fall in? `self_change` (touches the factory itself) beats
+ * `restricted_change` (store listing text, pricing, billing, permissions, privacy, new dependencies, auth,
+ * or flagged hold/needs-owner/high risk by the release policy). Anything else is null (an ordinary change).
+ * Doubt resolves upwards: a false positive only costs one approval.
+ * @param {{labels?:Array<string|{name:string}>, files?:Array<{filename:string, previous_filename?:string}>, risk?:{risk:string}|null, title?:string}} input
+ * @returns {{category:'self_change'|'restricted_change'|null, reasons:string[]}}
+ */
+export function classifyChange({ labels = [], files = [], risk = null, title = "" } = {}) {
+  const names = [];
+  for (const f of Array.isArray(files) ? files : []) for (const n of [f?.filename, f?.previous_filename]) if (n) names.push(norm(n));
+  const self = names.filter((n) => !checkPaths([n], SELF_CHANGE_GLOBS).ok);
+  if (self.length) return { category: "self_change", reasons: [...new Set(self)].slice(0, 5).map((n) => `touches the factory itself: ${n}`) };
+  const reasons = [];
+  for (const l of labels) if (OWNER_LABELS.includes(labelName(l))) reasons.push(`label ${labelName(l)}`);
+  if (risk?.risk === "high") reasons.push("the release policy classed it high risk (deny path, CI, lockfile, migration, auth or secret-like path)");
+  for (const n of names) {
+    if (isManifest(n) || isLockfile(n)) reasons.push(`dependency manifest or lockfile: ${n}`);
+  }
+  const text = [title, ...names].join("\n").replace(/[_./-]+/g, " ");
+  for (const area of restrictedAreas(text)) reasons.push(`mentions ${area.replace("_", " ")}`);
+  return reasons.length ? { category: "restricted_change", reasons: [...new Set(reasons)].slice(0, 8) } : { category: null, reasons: [] };
+}

@@ -21,6 +21,8 @@ import * as queueLib from "../lib/queue.mjs";
 import { runClaude as realRunClaude } from "../worker/claude-runner.mjs";
 import { factoryDir, factoryPaused, logPaused, releaseTick } from "./release.mjs";
 import { computeWeights, writeWeights, retro } from "./learn.mjs";
+import { sendDigest } from "./digest.mjs";
+import { runObjectiveTick, objectiveProgress } from "./objective.mjs";
 
 export const LOCK_STALE_MS = 2 * 3600 * 1000;
 export const RETRO_EVERY_MS = 7 * 24 * 3600 * 1000;
@@ -204,7 +206,8 @@ async function lazy(file, inject, name) {
 
 /**
  * Run one factory tick. Order: scouts, planner (per repo, throttled to tick_minutes), release,
- * weights, weekly retro. Never throws.
+ * weights, weekly retro, digest. Never throws. With an objective or self_improve configured, steps
+ * "objective" (after release) and "self_improve" (before digest) are added.
  * @param {object} [deps] see buildTickDeps(); also runScouts, planGoals, releaseTick, retro overrides
  * @returns {Promise<{paused?:boolean, locked?:boolean, ran:string[], skipped:object[], errors:object[], scouts?:object, planned?:object[], release?:object, weights?:object, retro?:object}>}
  */
@@ -218,6 +221,8 @@ export async function tick(deps = {}) {
     d.guard ??= guardLib;
     d.now ??= () => new Date();
     d.factoryCfg ??= d.config.factory;
+    // Text for the digest: progress toward each repo's stated objective (docs/OBJECTIVES.md).
+    d.objectiveProgress ??= () => objectiveProgress({ deps: d });
     const now = () => toDate(d.now);
     const ledger = d.ledger;
     const logError = (step, err, repo = null) => {
@@ -301,6 +306,18 @@ export async function tick(deps = {}) {
       summary.release = await (d.releaseTick ?? releaseTick)(d);
     });
 
+    // 3b. objectives (docs/OBJECTIVES.md): metric snapshot, experiments for newly merged factory PRs,
+    // judging. Runs only when a repo has an `objective`, so other setups see no new step.
+    if (Object.keys(d.config.repos || {}).some((r) => repoConfig(d.config, r)?.objective)) {
+      await step("objective", async () => {
+        const events = ledger.readEvents({ since: new Date(now().getTime() - 62 * 24 * 3600 * 1000) });
+        const tasks = await Promise.resolve()
+          .then(() => (d.queue ?? queueLib).list({}))
+          .catch(() => []);
+        summary.objective = await (d.runObjectiveTick ?? runObjectiveTick)({ deps: d, events, tasks, onError: logError });
+      });
+    }
+
     // 4. learn: merge rates -> weights the scouts read next tick
     await step("learn", async () => {
       const events = ledger.readEvents({ since: new Date(now().getTime() - 31 * 24 * 3600 * 1000) });
@@ -334,6 +351,32 @@ export async function tick(deps = {}) {
       state.lastRetro = now().toISOString();
       writeLoopState(state);
       summary.retro = { file: r.file, model_status: r.model_status };
+    });
+
+    // 5b. self-improvement (docs/OBJECTIVES.md): weekly proposals; approved prompt changes are applied
+    // here, only after the oversight gate said proceed. Runs only when a repo enables `self_improve`.
+    const selfImproveRepos = Object.keys(d.config.repos || {}).filter((r) => repoConfig(d.config, r)?.self_improve?.enabled);
+    if (selfImproveRepos.length) {
+      await step("self_improve", async () => {
+        const mod = await import("./self-improve.mjs");
+        summary.self_improve = { settled: await (d.settleProposals ?? mod.settleProposals)({ deps: d }), proposed: [] };
+        for (const repo of selfImproveRepos) {
+          if (halted("self_improve")) break;
+          try {
+            const r = await (d.proposeImprovements ?? mod.proposeImprovements)({ repo, repoCfg: repoConfig(d.config, repo), deps: d });
+            summary.self_improve.proposed.push({ repo, status: r.status, proposal_path: r.proposal_path });
+          } catch (err) {
+            logError("self_improve", err, repo);
+          }
+        }
+      });
+    }
+
+    // 6. digest (docs/OVERSIGHT.md): tells the human what happened; sent at most every oversight.digest.every_hours
+    await step("digest", async () => {
+      const r = await (d.sendDigest ?? sendDigest)({ ...d, now: d.now });
+      summary.digest = { sent: Boolean(r?.sent), reason: r?.reason ?? null };
+      if (String(r?.reason ?? "").startsWith("error")) throw new Error(`digest failed: ${r.reason}`);
     });
 
     try {

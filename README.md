@@ -34,7 +34,7 @@ It runs on your own machine, on your own Claude Code plan by default (no API key
 
 ## What it does
 
-- **Scouts** file issues: `failing-tests`, `ci-failures`, `deps` (patch and minor bumps, high and critical advisories), `coverage-gaps`, `todo-debt`, `error-feed` (any JSON feed or command), and `ideas` (improvement ideas from your metrics and from competitor research). See [docs/SCOUTS.md](docs/SCOUTS.md) and [docs/IDEAS.md](docs/IDEAS.md).
+- **Scouts** file issues: `failing-tests`, `ci-failures`, `deps` (patch and minor bumps, high and critical advisories), `coverage-gaps`, `todo-debt`, `error-feed` (any JSON feed or command), and `ideas` (improvement ideas from your metrics and from competitor research) and `feature-parity` (gaps against a named benchmark app). See [docs/SCOUTS.md](docs/SCOUTS.md) and [docs/IDEAS.md](docs/IDEAS.md).
 - **Planner** turns `GOALS.md` into one epic with up to six small subtasks, and **bootstrap** creates a brand new repo from a spec. See [docs/PLANNER.md](docs/PLANNER.md).
 - **Worker** runs the model in a worktree with a turn cap and a timeout, runs your setup and test commands, checks the diff (deny paths, secret patterns, size cap), then the harness itself pushes the branch and opens the draft PR.
 - **Reviewer** posts one non-blocking review comment on each PR it opened.
@@ -52,6 +52,18 @@ Set per repo with `autonomy`:
 | `auto_merge_low_risk` | The harness merges PRs that pass every gate: low risk (tests, docs, markdown only), small diff, an allowed author, a clean current review, passing checks, no `hold` label, settle time elapsed. Deploys run only through your own `deploy_command`, only after a green post-merge check. |
 
 Kill switches: `agentctl pause <hours>`, and `touch ~/.claudevin/factory/PAUSE` for the factory loop.
+
+## Objectives
+
+Optionally give a repo a stated objective (revenue, user acquisition, feature parity, retention, quality or your own) and a metric command. The factory then aims its ideas at that goal, measures whether each merged change moved the number, reweights what it proposes from the results, and once a week proposes changes to its own prompts. Prompt changes take effect only after a human approves them; guardrails, allowlists, deny paths, autonomy, oversight and config are never changed by the factory. See [docs/OBJECTIVES.md](docs/OBJECTIVES.md), including its limits (small user counts make most results inconclusive).
+
+## Human oversight
+
+Separate from autonomy, `oversight` sets how much a person is involved: `info_only` (it acts and tells you),
+`approve_key_actions` (the default: merges, releases and deploys wait for your `/approve` comment on a GitHub
+issue) or `approve_all`. Changes to the factory itself, and anything touching pricing, billing, permissions,
+privacy, dependencies, auth or store listings, always need your approval in every mode. A periodic digest tells you
+what happened and what is waiting. See [docs/OVERSIGHT.md](docs/OVERSIGHT.md).
 
 ## Model backends
 
@@ -103,7 +115,7 @@ Providers: `claude-code`, `openai-compatible`, `anthropic-api`, `command`. Roles
 
    This installs the router (every 5 minutes), the worker and the factory tick (hourly).
 
-Other commands: `poll`, `queue`, `report --out report.html`, `pause <hours>`, `resume`, `factory [--once]`, `factory status`, `new <name> --spec-file <file>`, `uninstall`, `print-launchd`.
+Other commands: `poll`, `queue`, `report --out report.html`, `pause <hours>`, `resume`, `factory [--once]`, `factory status`, `factory digest [--send]`, `approvals`, `new <name> --spec-file <file>`, `uninstall`, `print-launchd`.
 
 ## Safety model
 
@@ -112,6 +124,7 @@ Other commands: `poll`, `queue`, `report --out report.html`, `pause <hours>`, `r
 - **The harness pushes, not the model.** The model has no GitHub token and a scrubbed environment (no `GH_TOKEN`, no `ANTHROPIC_*`, no provider keys).
 - **Gates before any push.** `deny_paths` (workflows, env files and keys by default), secret pattern scan on added lines, diff size cap.
 - **Limits.** Daily run cap, concurrency cap, per-run turn cap and timeout, quota pause when the model reports a usage limit, a circuit breaker on reverts.
+- **A human can be in the loop.** Merges, deploys and releases can require your `/approve`, and edits to the factory's own rules always do. See [docs/OVERSIGHT.md](docs/OVERSIGHT.md).
 - **It cannot loosen its own rules.** The learn loop may reweight what it proposes; changes to guardrails, allowlists, autonomy or config are only ever written as proposals for a human.
 
 Read [docs/SECURITY.md](docs/SECURITY.md) for the threat model, including what the sandbox does not cover.

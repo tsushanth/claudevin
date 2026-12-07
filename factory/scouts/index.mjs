@@ -6,6 +6,7 @@ import * as coverageGaps from "./coverage-gaps.mjs";
 import * as todoDebt from "./todo-debt.mjs";
 import * as errorFeed from "./error-feed.mjs";
 import * as ideas from "./ideas.mjs";
+import * as featureParity from "./feature-parity.mjs";
 
 /** @type {Record<string, {name:string, scan:Function}>} */
 export const scouts = {
@@ -16,6 +17,7 @@ export const scouts = {
   [todoDebt.name]: todoDebt,
   [errorFeed.name]: errorFeed,
   [ideas.name]: ideas,
+  [featureParity.name]: featureParity,
 };
 
 /**

@@ -23,6 +23,7 @@ import * as guardLib from "../lib/guard.mjs";
 import * as ledgerLib from "../lib/ledger.mjs";
 
 export const WINDOW_DAYS = 30;
+export const OBJECTIVE_WINDOW_DAYS = 60; // objective outcomes arrive slowly (horizon days after a merge)
 export const MIN_OUTCOMES = 3;
 export const RETRO_TOOLS = ["Read", "Glob", "Grep"];
 export const RETRO_DISALLOWED = ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"];
@@ -53,6 +54,22 @@ export function weightFor(merged, closed) {
 }
 
 /**
+ * Weight for an idea category from objective outcomes (docs/OBJECTIVES.md): wins raise it, losses
+ * lower it, inconclusive results are neutral. Same clamp as weightFor (0.2..1.5), neutral 1 with
+ * fewer than MIN_OUTCOMES outcomes. weight = clamp(1 + 0.8 * (wins - losses) / outcomes).
+ * @param {number} wins
+ * @param {number} losses
+ * @param {number} [inconclusive]
+ * @returns {number}
+ */
+export function categoryWeightFor(wins, losses, inconclusive = 0) {
+  const n = wins + losses + inconclusive;
+  if (n < MIN_OUTCOMES) return 1;
+  const w = 1 + (0.8 * (wins - losses)) / n;
+  return Math.round(Math.min(1.5, Math.max(0.2, w)) * 1000) / 1000;
+}
+
+/**
  * Final outcome per PR in the window: merged wins over closed.
  * @returns {Map<string, "merged"|"closed">}
  */
@@ -73,7 +90,8 @@ function outcomes(events, startMs) {
 /**
  * Merge rate per scout and per task kind over the last 30 days.
  * @param {{events:object[], tasks?:object[], now?:Date|number|string|Function}} input
- * @returns {{byScout:Record<string,number>, byKind:Record<string,number>, window_days:number, stats:{byScout:object, byKind:object}}}
+ * `byCategory` comes from objective_outcome events (60 day window), see categoryWeightFor.
+ * @returns {{byScout:Record<string,number>, byKind:Record<string,number>, byCategory:Record<string,number>, window_days:number, stats:{byScout:object, byKind:object, byCategory:object}}}
  */
 export function computeWeights({ events = [], tasks = [], now } = {}) {
   const start = nowMs(now) - WINDOW_DAYS * DAY;
@@ -112,8 +130,30 @@ export function computeWeights({ events = [], tasks = [], now } = {}) {
   // Scouts that filed issues but have no outcome yet are listed with the neutral weight.
   for (const scout of scoutByIssue.values()) stats.byScout[scout] ||= { merged: 0, closed: 0 };
 
+  // Objective outcomes (docs/OBJECTIVES.md): category -> win/loss/inconclusive over the last 60 days.
+  const objStart = nowMs(now) - OBJECTIVE_WINDOW_DAYS * DAY;
+  const seenOutcome = new Set();
+  const catStats = {};
+  for (const ev of events) {
+    if (ev.type !== "objective_outcome" || !ev.category || typeof ev.category !== "string") continue;
+    const t = Date.parse(ev.ts);
+    if (Number.isNaN(t) || t < objStart) continue;
+    const id = `${ev.repo}#${ev.id ?? ev.pr_number ?? t}`;
+    if (seenOutcome.has(id)) continue;
+    seenOutcome.add(id);
+    const row = catStats[ev.category] || (catStats[ev.category] = { win: 0, loss: 0, inconclusive: 0 });
+    if (ev.verdict === "win") row.win += 1;
+    else if (ev.verdict === "loss") row.loss += 1;
+    else row.inconclusive += 1;
+  }
+  const byCategory = Object.fromEntries(
+    Object.entries(catStats)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => [k, categoryWeightFor(v.win, v.loss, v.inconclusive)]),
+  );
+
   const toWeights = (m) => Object.fromEntries(Object.entries(m).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, weightFor(v.merged, v.closed)]));
-  return { byScout: toWeights(stats.byScout), byKind: toWeights(stats.byKind), window_days: WINDOW_DAYS, stats };
+  return { byScout: toWeights(stats.byScout), byKind: toWeights(stats.byKind), byCategory, window_days: WINDOW_DAYS, stats: { ...stats, byCategory: catStats } };
 }
 
 /**
@@ -129,6 +169,7 @@ export function writeWeights(weights, opts = {}) {
   const body = {
     byScout: weights.byScout || {},
     byKind: weights.byKind || {},
+    byCategory: weights.byCategory || {},
     window_days: weights.window_days ?? WINDOW_DAYS,
     computed_at: new Date(nowMs(opts.now)).toISOString(),
   };
