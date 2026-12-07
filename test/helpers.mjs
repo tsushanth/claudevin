@@ -4,19 +4,19 @@ import os from "node:os";
 import path from "node:path";
 
 /**
- * Create a temp dir, point SWE_AGENT_STATE at it, and return a cleanup that
+ * Create a temp dir, point CLAUDEVIN_STATE at it, and return a cleanup that
  * restores the previous value and deletes the dir.
  * @returns {{dir:string, cleanup:()=>void}}
  */
 export function useTempState() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swe-agent-test-"));
-  const prev = process.env.SWE_AGENT_STATE;
-  process.env.SWE_AGENT_STATE = dir;
+  const prev = process.env.CLAUDEVIN_STATE;
+  process.env.CLAUDEVIN_STATE = dir;
   return {
     dir,
     cleanup() {
-      if (prev === undefined) delete process.env.SWE_AGENT_STATE;
-      else process.env.SWE_AGENT_STATE = prev;
+      if (prev === undefined) delete process.env.CLAUDEVIN_STATE;
+      else process.env.CLAUDEVIN_STATE = prev;
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };

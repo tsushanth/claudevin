@@ -21,15 +21,15 @@ The worker turns one queued task into a draft pull request. Code: `worker/claude
 5. The harness stages everything, diffs against the base commit and rejects (nothing pushed) when the
    diff is empty (`no_change`), touches a `deny_paths` entry, adds a secret (added lines only), or is over
    the line limit (the smaller of the task and repo limits).
-6. One squashed commit is made as `claude-swe-agent <noreply@users.noreply.github.com>` with a
+6. One squashed commit is made as `claudevin <noreply@users.noreply.github.com>` with a
    `Co-authored-by: Claude <noreply@anthropic.com>` trailer. Git hooks are disabled for harness git calls.
 7. `test_commands` run in the worktree with a scrubbed environment. A failing run still opens the PR; the
    body says "tests failing" and carries the output tail (dropped if it looks like a secret).
 8. The harness pushes `HEAD:refs/heads/claude/...` (never forced, never the default branch), creates the
    draft PR, comments on the source issue and appends `pr_opened`. The worktree is removed, the branch kept.
 
-Every comment the harness posts starts with `<!-- claude-swe-agent:note -->` on its own line so the
-router never re-triggers on it. PR bodies start with `<!-- claude-swe-agent:pr -->`.
+Every comment the harness posts starts with `<!-- claudevin:note -->` on its own line so the
+router never re-triggers on it. PR bodies start with `<!-- claudevin:pr -->`.
 
 ### Continuing an agent PR
 

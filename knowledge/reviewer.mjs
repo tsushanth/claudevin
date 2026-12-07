@@ -15,7 +15,7 @@ import { loadConfig, repoConfig } from "../lib/config.mjs";
 import { loadPrompt, renderTemplate, untrustedBlock } from "./store.mjs";
 import { extractJsonObject } from "./lessons.mjs";
 
-export const REVIEW_MARKER = "<!-- claude-swe-agent:review -->";
+export const REVIEW_MARKER = "<!-- claudevin:review -->";
 export const REVIEW_EVENT = "COMMENT";
 export const REVIEW_TOOLS = ["Read", "Glob", "Grep"];
 export const REVIEW_DISALLOWED = ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"];
@@ -26,7 +26,7 @@ const SEVERITIES = ["blocker", "major", "minor", "nit"];
 const MAX_FINDINGS = 25;
 const FALLBACK_DENY = [".github/", "**/.env*", "**/*.pem", "**/*.key"];
 export const FOOTER =
-  "_This is an automated review by claude-swe-agent. It cannot approve, request changes or merge; a human decides._";
+  "_This is an automated review by claudevin. It cannot approve, request changes or merge; a human decides._";
 
 /**
  * Truncate a diff to a byte limit with a visible note.
@@ -171,8 +171,7 @@ async function defaultGithub() {
 }
 
 async function defaultRunClaude() {
-  const m = await import("../worker/claude-runner.mjs");
-  return m.runClaude;
+  return (await import("../llm/index.mjs")).defaultRunner();
 }
 
 function result(outcome, extra = {}) {
@@ -293,6 +292,7 @@ export async function reviewPr(task, deps = {}) {
     });
     const run = await runClaude(
       {
+        role: "review",
         cwd,
         prompt,
         maxTurns: 8,

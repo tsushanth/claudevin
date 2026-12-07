@@ -59,8 +59,7 @@ function result(outcome, extra = {}) {
 }
 
 async function defaultRunClaude() {
-  const m = await import("../worker/claude-runner.mjs");
-  return m.runClaude;
+  return (await import("../llm/index.mjs")).defaultRunner();
 }
 
 /**
@@ -86,6 +85,7 @@ export async function generateWiki(task, deps = {}) {
   try {
     run = await runClaude(
       {
+        role: "wiki",
         cwd: wt.dir,
         prompt: loadPrompt("wiki"),
         maxTurns: 25,

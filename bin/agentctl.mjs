@@ -21,6 +21,10 @@ commands:
   pause <hours>                  stop starting new runs for N hours
   resume                         clear a pause
   config-check                   validate config, gh login and the claude binary
+  factory [--once]               run the factory tick (scouts, planner, release policy, learning)
+  factory status                 show weights, open proposals and the last tick
+  new <name> --spec-file <file> [--owner <login>]
+                                 bootstrap a new private repo from a spec, then plan it
   install | uninstall | print-launchd
                                  manage the macOS launchd jobs
   status                         queue, runs today, quota pause, recent events
@@ -253,16 +257,78 @@ async function cmdConfigCheck(args, io) {
     failures += 1;
   }
 
-  const claudeBin = process.env.CLAUDE_BIN || "claude";
-  const found = io.which(claudeBin);
-  if (found) ok(`${claudeBin} found at ${found}`);
-  else {
-    bad(`${claudeBin} not found on PATH (install Claude Code and sign in)`);
+  // Model backend: check the llm block, and only require the claude binary when a role uses it.
+  const llmMod = await loadModule("llm/index.mjs", io);
+  const problems = llmMod.validateLlmConfig(config?.llm);
+  for (const p of problems) {
+    bad(`llm: ${p}`);
     failures += 1;
+  }
+  const roleProviders = llmMod.ROLES.map((r) => ({ role: r, cfg: llmMod.resolveProvider(config || {}, r) }));
+  const used = [...new Set(roleProviders.map((x) => x.cfg.provider))];
+  if (!problems.length) ok(`llm provider(s): ${used.join(", ")}`);
+  for (const { cfg } of roleProviders.filter((x, i, a) => a.findIndex((y) => y.cfg.provider === x.cfg.provider && y.cfg.api_key_env === x.cfg.api_key_env) === i)) {
+    if (cfg.api_key_env) {
+      if (process.env[cfg.api_key_env]) ok(`${cfg.api_key_env} is set (value not shown)`);
+      else warn(`${cfg.api_key_env} is not set in this shell; the launchd jobs need it in their environment`);
+    }
+  }
+  if (used.includes("claude-code")) {
+    const claudeBin = process.env.CLAUDE_BIN || "claude";
+    const found = io.which(claudeBin);
+    if (found) ok(`${claudeBin} found at ${found}`);
+    else {
+      bad(`${claudeBin} not found on PATH (install Claude Code and sign in)`);
+      failures += 1;
+    }
   }
 
   io.out(failures === 0 ? "config-check: all good" : `config-check: ${failures} problem(s)`);
   return failures === 0 ? 0 : 1;
+}
+
+async function cmdFactory(args, io) {
+  const { flags, positional } = parseArgs(args, { once: "bool" });
+  if (positional[0] === "status") {
+    const paths = await loadModule("lib/paths.mjs", io);
+    const dir = path.join(paths.stateDir(), "factory");
+    const read = (f) => {
+      try {
+        return fs.readFileSync(path.join(dir, f), "utf8");
+      } catch {
+        return null;
+      }
+    };
+    const json = (f) => {
+      try {
+        return JSON.parse(read(f));
+      } catch {
+        return null;
+      }
+    };
+    io.out(`factory state: ${dir}`);
+    io.out(`paused: ${fs.existsSync(path.join(dir, "PAUSE")) ? "yes (PAUSE file present)" : "no"}`);
+    io.out(`weights: ${JSON.stringify(json("weights.json")?.byScout ?? "none yet")}`);
+    io.out(`planner: ${JSON.stringify(json("planner.json") ?? "no plans yet")}`);
+    const prop = read("proposals.md");
+    io.out(prop ? `proposals.md: ${prop.split("\n").length} lines (review it: ${path.join(dir, "proposals.md")})` : "proposals.md: none yet");
+    return 0;
+  }
+  const mod = await loadModule("factory/loop.mjs", io);
+  return await mod.main(flags.once ? ["--once"] : []);
+}
+
+async function cmdNew(args, io) {
+  const { flags, positional } = parseArgs(args, { "spec-file": "string", owner: "string" });
+  const name = positional[0];
+  if (!name || !flags["spec-file"]) throw new UsageError("new needs <name> and --spec-file <file>");
+  const spec = fs.readFileSync(String(flags["spec-file"]), "utf8");
+  const owner = String(flags.owner || io.exec("gh", ["api", "user", "--jq", ".login"]).stdout.trim());
+  const mod = await loadModule("factory/bootstrap.mjs", io);
+  const r = await mod.newProject({ name, owner, spec, visibility: "private", deps: {} });
+  io.out(`new: created ${r.repo_url}`);
+  if (r.config_snippet) io.out(`add this to config/repos.json to let the factory work on it:\n${JSON.stringify(r.config_snippet, null, 2)}`);
+  return 0;
 }
 
 async function cmdLaunchd(cmd, args, io) {
@@ -335,6 +401,10 @@ export async function main(argv, overrides = {}) {
         return await cmdResume(rest, io);
       case "config-check":
         return await cmdConfigCheck(rest, io);
+      case "factory":
+        return await cmdFactory(rest, io);
+      case "new":
+        return await cmdNew(rest, io);
       case "install":
       case "uninstall":
       case "print-launchd":

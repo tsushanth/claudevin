@@ -1,9 +1,9 @@
-# claude-swe-agent
+# claudevin
 
 A small, self-hosted harness that turns a GitHub issue (or an `@claude` comment) into a tested **draft pull request**. It drives the Claude Code CLI (`claude -p`) in a throwaway git worktree on your own machine, then the harness itself, not the model, pushes the branch and opens the draft PR. You review and merge. It never merges.
 
 - Zero npm dependencies. Node 22 or newer, ESM, `node:test`.
-- State is plain files (JSON and JSONL) under `~/.claude-swe-agent` (override with `SWE_AGENT_STATE`).
+- State is plain files (JSON and JSONL) under `~/.claudevin` (override with `CLAUDEVIN_STATE`).
 - GitHub access is REST only, through the `gh` CLI.
 
 ## How it relates to Devin

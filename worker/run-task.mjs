@@ -9,19 +9,20 @@ import * as guardLib from "../lib/guard.mjs";
 import * as githubLib from "../lib/github.mjs";
 import * as ledgerLib from "../lib/ledger.mjs";
 import * as queueLib from "../lib/queue.mjs";
-import { runClaude as realRunClaude, defaultAllowedTools, defaultDisallowedTools } from "./claude-runner.mjs";
+import { defaultAllowedTools, defaultDisallowedTools } from "./claude-runner.mjs";
+import { runLLM } from "../llm/index.mjs";
 import { buildSettings, writeSettings } from "./sandbox-settings.mjs";
 
 const MAX_QUOTA_ATTEMPTS = 3;
 /** Every comment the harness posts starts with this line so the router never reacts to it. */
-export const NOTE_MARKER = "<!-- claude-swe-agent:note -->";
+export const NOTE_MARKER = "<!-- claudevin:note -->";
 const CONTINUE_BRANCH_RE = /^claude\/[A-Za-z0-9._\/-]+$/;
 const SYSTEM_APPEND =
   "You are running headless inside an automated harness. Do not commit, push or open a pull request; " +
   "the harness does that. Do not use the network. Stop when the task is done.";
 
 /** Identity used for task commits (no operator identity). */
-export const COMMIT_IDENTITY = ["-c", "user.name=claude-swe-agent", "-c", "user.email=noreply@users.noreply.github.com"];
+export const COMMIT_IDENTITY = ["-c", "user.name=claudevin", "-c", "user.email=noreply@users.noreply.github.com"];
 
 function tail(text, max = 3000) {
   const s = String(text || "").trim();
@@ -95,7 +96,7 @@ export async function resolveDeps(deps = {}) {
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
       timeoutMs: o.timeoutMs ?? 300_000,
     });
-  d.runClaude ??= (opts, cd) => realRunClaude(opts, { ...cd, run: d.run, claudeBin: d.claudeBin });
+  d.runClaude ??= (opts, cd) => runLLM(opts, { ...cd, run: d.run, claudeBin: d.claudeBin, config: d.config });
   d.remoteUrl ??= (repo) => `https://github.com/${repo}.git`;
   d.config ??= loadConfig();
   d.paths ??= ensureDirs();
@@ -127,8 +128,12 @@ function addedLines(diff) {
 
 function buildPrBody({ task, run, stat, tests, d }) {
   const lines = [];
-  lines.push("<!-- claude-swe-agent:pr -->");
-  lines.push(`Draft pull request opened by claude-swe-agent for task \`${task.id}\`.`);
+  lines.push("<!-- claudevin:pr -->");
+  // Machine-readable test result for the release policy. It must stay above the first "## " heading,
+  // because the policy trusts this header only, not the model-written summary below.
+  if (tests.status === "passing") lines.push("<!-- claudevin:tests=pass -->");
+  else if (tests.status === "failing") lines.push("<!-- claudevin:tests=fail -->");
+  lines.push(`Draft pull request opened by claudevin for task \`${task.id}\`.`);
   if (task.source?.url) lines.push(`Source: ${task.source.url}`);
   else if (task.source?.number) lines.push(`Source: #${task.source.number}`);
   lines.push("", "## Agent summary (written by the model, not verified)", "", clip(run.text, 1500) || "(no summary from the model)");
@@ -149,7 +154,7 @@ function buildPrBody({ task, run, stat, tests, d }) {
   lines.push("", `Turns: ${run.turns}, cost: $${run.costUsd.toFixed(4)}. Review before merging; this agent never merges.`);
   let body = lines.join("\n");
   if (d.guard.scanForSecrets(body).length) {
-    body = "<!-- claude-swe-agent:pr -->\nDraft pull request opened by claude-swe-agent. Summary and test output omitted: possible secret.";
+    body = "<!-- claudevin:pr -->\nDraft pull request opened by claudevin. Summary and test output omitted: possible secret.";
   }
   return body;
 }
@@ -240,6 +245,7 @@ export async function runTask(task, deps = {}) {
       ? k.buildTaskPrompt(task, { context })
       : `Task: ${task.spec?.title || ""}\n\n${task.spec?.body || ""}\n\n${context || ""}\n\nMake the change and run the tests. Do not commit or push.`;
     const run = await d.runClaude({
+      role: "implement",
       cwd: wt,
       prompt,
       systemAppend: SYSTEM_APPEND,
@@ -325,7 +331,7 @@ export async function runTask(task, deps = {}) {
       }
     }
     if (!continueBranch) {
-      d.ledger.appendEvent({ type: "pr_opened", task_id: task.id, repo: task.repo, pr_url: pr.html_url, pr_number: pr.number, branch });
+      d.ledger.appendEvent({ type: "pr_opened", task_id: task.id, repo: task.repo, pr_url: pr.html_url, pr_number: pr.number, branch, ...(task.source?.type === "issue" && task.source.number ? { source_number: task.source.number } : {}) });
     }
     return done({ ...usage, outcome: "pr_opened", pr_url: pr.html_url, branch, notes });
   } catch (err) {

@@ -11,8 +11,8 @@ Environment variables:
 
 | Variable | Meaning |
 | --- | --- |
-| `SWE_AGENT_CONFIG` | Path to a config file, overrides `config/repos.json`. |
-| `SWE_AGENT_STATE` | State directory, default `~/.claude-swe-agent`. |
+| `CLAUDEVIN_CONFIG` | Path to a config file, overrides `config/repos.json`. |
+| `CLAUDEVIN_STATE` | State directory, default `~/.claudevin`. |
 | `CLAUDE_BIN` | Path or name of the Claude Code binary, default `claude`. |
 
 Loading fails with a message naming the bad field if the file is missing, not valid JSON, or has a wrong type.

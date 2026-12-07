@@ -1,23 +1,23 @@
-# Example systemd user unit for the claude-swe-agent worker daemon.
-# Copy to ~/.config/systemd/user/claude-swe-agent.service, edit the paths, then:
+# Example systemd user unit for the claudevin worker daemon.
+# Copy to ~/.config/systemd/user/claudevin.service, edit the paths, then:
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now claude-swe-agent.service
+#   systemctl --user enable --now claudevin.service
 #
 # The unit holds no secrets. `gh` and `claude` use their own stored logins
 # (run `gh auth login` and `claude` once as the same user).
 
 [Unit]
-Description=claude-swe-agent worker daemon
+Description=claudevin worker daemon
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/path/to/claude-swe-agent
-Environment=SWE_AGENT_STATE=%h/.claude-swe-agent
+WorkingDirectory=/path/to/claudevin
+Environment=CLAUDEVIN_STATE=%h/.claudevin
 # Make sure node, gh, git and claude are on PATH (adjust to your install).
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:%h/.local/bin
-ExecStart=/usr/bin/node /path/to/claude-swe-agent/worker/daemon.mjs
+ExecStart=/usr/bin/node /path/to/claudevin/worker/daemon.mjs
 Restart=always
 RestartSec=30
 

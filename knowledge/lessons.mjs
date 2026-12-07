@@ -102,8 +102,7 @@ async function defaultGithub() {
 }
 
 async function defaultRunClaude() {
-  const m = await import("../worker/claude-runner.mjs");
-  return m.runClaude;
+  return (await import("../llm/index.mjs")).defaultRunner();
 }
 
 function baseResult(outcome, extra = {}) {
@@ -160,7 +159,7 @@ export async function captureLesson(task, deps = {}) {
   }
 
   const feedback = [...reviews, ...comments]
-    .filter((r) => r && typeof r.body === "string" && r.body.trim() && !r.body.includes("<!-- claude-swe-agent:review -->"))
+    .filter((r) => r && typeof r.body === "string" && r.body.trim() && !r.body.includes("<!-- claudevin:review -->"))
     .map((r) => `- ${r.user && r.user.login ? r.user.login : "someone"}: ${r.body.replace(/\s+/g, " ").trim().slice(0, 600)}`)
     .slice(0, 12)
     .join("\n");
@@ -188,6 +187,7 @@ export async function captureLesson(task, deps = {}) {
   try {
     run = await runClaude(
       {
+        role: "lesson",
         cwd,
         prompt,
         maxTurns: 6,

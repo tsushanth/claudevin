@@ -78,7 +78,7 @@ test("truncateDiff caps at 60 KB and notes the omission", () => {
 });
 
 test("sanitizeText neutralises mentions and html comments", () => {
-  const s = sanitizeText("hi @octocat <!-- claude-swe-agent:review --> bye");
+  const s = sanitizeText("hi @octocat <!-- claudevin:review --> bye");
   assert.ok(!s.includes("<!--"));
   assert.ok(s.includes("`@octocat`"));
 });
@@ -223,7 +223,7 @@ test("reviewPr truncates a big diff in the prompt but checks the full diff", wit
 }));
 
 test("every review body has the literal marker and a Reviewed commit line", withState(async () => {
-  assert.equal(REVIEW_MARKER, "<!-- claude-swe-agent:review -->");
+  assert.equal(REVIEW_MARKER, "<!-- claudevin:review -->");
   // model ok, model failed, and model quota all carry both
   const runners = [
     async () => ({ ok: true, text: goodAnswer }),
@@ -234,7 +234,7 @@ test("every review body has the literal marker and a Reviewed commit line", with
     const gh = makeGh();
     await reviewPr(task, { gh, repoCfg, runClaude, setQuotaPause: () => {} });
     const [post] = postedReviews(gh);
-    assert.ok(post.body.startsWith("<!-- claude-swe-agent:review -->"));
+    assert.ok(post.body.startsWith("<!-- claudevin:review -->"));
     assert.ok(post.body.includes(`Reviewed commit: ${SHA}`));
   }
 }));

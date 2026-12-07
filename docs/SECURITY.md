@@ -53,6 +53,6 @@ The scan looks for known shapes: private key blocks, GitHub tokens (`gh[pousr]_`
 
 ## Other notes
 
-- The ledger and queue files may contain issue text and PR URLs. Keep the state directory private (`SWE_AGENT_STATE`, default `~/.claude-swe-agent`).
+- The ledger and queue files may contain issue text and PR URLs. Keep the state directory private (`CLAUDEVIN_STATE`, default `~/.claudevin`).
 - The HTML report makes no network requests and escapes all text, but it lists repo names and counts; do not publish it if repo names are private.
 - Usage runs on your own Claude login. Do not copy that login or its token into servers or shared systems.

@@ -144,7 +144,7 @@ test("happy path opens a draft PR from a claude/ branch", async () => {
   assert.equal(pr.title, "Fix the add bug");
   assert.match(pr.body, /Status: passing/);
   assert.match(pr.body, /app\.js/);
-  assert.equal(git(remote, "log", "-1", "--format=%an <%ae>", res.branch), "claude-swe-agent <noreply@users.noreply.github.com>");
+  assert.equal(git(remote, "log", "-1", "--format=%an <%ae>", res.branch), "claudevin <noreply@users.noreply.github.com>");
   assert.match(git(remote, "log", "-1", "--format=%B", res.branch), /Fix the add bug\n\nCo-authored-by: Claude <noreply@anthropic.com>/);
   assert.equal(git(remote, "show", `${res.branch}:app.js`), "export const a = 2;");
   const c = d.github.calls.comments[0];

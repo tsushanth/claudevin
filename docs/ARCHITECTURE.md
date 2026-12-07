@@ -1,6 +1,6 @@
 # Architecture
 
-claude-swe-agent is a set of small ESM modules that communicate through files. There is no server and no database. The binding interface between modules is `docs/CONTRACTS.md`.
+claudevin is a set of small ESM modules that communicate through files. There is no server and no database. The binding interface between modules is `docs/CONTRACTS.md`.
 
 ```
                   +------------------+
@@ -16,7 +16,7 @@ claude-swe-agent is a set of small ESM modules that communicate through files. T
               | enqueue                       ^ claim
               v                               |
    +------------------------------------------+---+
-   |  state dir (SWE_AGENT_STATE)                  |
+   |  state dir (CLAUDEVIN_STATE)                  |
    |    queue/<id>.json    work/    locks/         |
    |    ledger.jsonl       knowledge/<repo>/       |
    |    quota_pause_until                          |

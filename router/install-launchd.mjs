@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Render, install and remove the launchd agents for claude-swe-agent.
+// Render, install and remove the launchd agents for claudevin.
 //   node router/install-launchd.mjs [--print]      print both plists (default)
 //   node router/install-launchd.mjs --install      write to ~/Library/LaunchAgents and bootstrap
 //   node router/install-launchd.mjs --uninstall    bootout and remove
@@ -12,8 +12,9 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const ROUTER_LABEL = "com.claude-swe-agent.router";
-export const WORKER_LABEL = "com.claude-swe-agent.worker";
+export const ROUTER_LABEL = "com.claudevin.router";
+export const WORKER_LABEL = "com.claudevin.worker";
+export const FACTORY_LABEL = "com.claudevin.factory";
 
 const SECRET_KEY_RE = /(token|secret|password|passwd|api[_-]?key|credential|auth)/i;
 
@@ -81,7 +82,7 @@ export function renderPlist(label, programArgs, { intervalSec, keepAlive, thrott
  */
 export function renderAll({ repoDir, nodePath, stateDir }) {
   const logDir = path.join(stateDir, "logs");
-  const envVars = { PATH: buildPath(nodePath), SWE_AGENT_STATE: stateDir };
+  const envVars = { PATH: buildPath(nodePath), CLAUDEVIN_STATE: stateDir };
   const common = { workingDir: repoDir, logDir, envVars };
   return {
     router: {
@@ -91,6 +92,11 @@ export function renderAll({ repoDir, nodePath, stateDir }) {
     worker: {
       label: WORKER_LABEL,
       plist: renderPlist(WORKER_LABEL, [nodePath, path.join(repoDir, "worker", "daemon.mjs")], { ...common, keepAlive: true, throttle: 30 }),
+    },
+    // The factory tick: scouts, planner, release policy, learning. Hourly; safe to overlap (lock file).
+    factory: {
+      label: FACTORY_LABEL,
+      plist: renderPlist(FACTORY_LABEL, [nodePath, path.join(repoDir, "bin", "agentctl.mjs"), "factory", "--once"], { ...common, intervalSec: 3600 }),
     },
   };
 }
@@ -126,9 +132,9 @@ export function main(argv = process.argv.slice(2), io = {}) {
   const o = parseArgs(argv);
   const repoDir = path.resolve(o.repoDir || path.join(path.dirname(fileURLToPath(import.meta.url)), ".."));
   const nodePath = o.nodePath || process.execPath;
-  const stateDir = path.resolve(o.stateDir || process.env.SWE_AGENT_STATE || path.join(os.homedir(), ".claude-swe-agent"));
+  const stateDir = path.resolve(o.stateDir || process.env.CLAUDEVIN_STATE || path.join(os.homedir(), ".claudevin"));
   const all = renderAll({ repoDir, nodePath, stateDir });
-  const jobs = [all.router, all.worker];
+  const jobs = [all.router, all.worker, all.factory];
 
   if (o.mode === "print") {
     for (const j of jobs) out(`<!-- ${j.label} -->\n${j.plist}\n`);

@@ -45,7 +45,7 @@ node --test --test-concurrency=1
 node --test fanout/*.test.mjs dashboard/*.test.mjs bin/*.test.mjs
 ```
 
-Tests that touch state use `test/helpers.mjs` (`useTempState()` points `SWE_AGENT_STATE` at a temp dir; `fakeGh()` stands in for the `gh` CLI).
+Tests that touch state use `test/helpers.mjs` (`useTempState()` points `CLAUDEVIN_STATE` at a temp dir; `fakeGh()` stands in for the `gh` CLI).
 
 ## Pull requests
 

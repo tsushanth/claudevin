@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { renderPlist, renderAll, xmlEscape, buildPath, ROUTER_LABEL, WORKER_LABEL } from "./install-launchd.mjs";
+import { renderPlist, renderAll, xmlEscape, buildPath, ROUTER_LABEL, WORKER_LABEL, FACTORY_LABEL } from "./install-launchd.mjs";
 
-const P = { repoDir: "/path/to/claude-swe-agent", nodePath: "/opt/node/bin/node", stateDir: "/path/to/state" };
+const P = { repoDir: "/path/to/claudevin", nodePath: "/opt/node/bin/node", stateDir: "/path/to/state" };
 
 test("xmlEscape", () => {
   assert.equal(xmlEscape(`a&b<c>"d"'e'`), "a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;");
@@ -19,14 +19,14 @@ test("router plist: interval job running agentctl poll", () => {
   const { router } = renderAll(P);
   assert.equal(router.label, ROUTER_LABEL);
   const x = router.plist;
-  assert.match(x, /<key>Label<\/key>\s*<string>com\.claude-swe-agent\.router<\/string>/);
-  assert.match(x, /<string>\/opt\/node\/bin\/node<\/string>\s*<string>\/path\/to\/claude-swe-agent\/bin\/agentctl\.mjs<\/string>\s*<string>poll<\/string>/);
+  assert.match(x, /<key>Label<\/key>\s*<string>com\.claudevin\.router<\/string>/);
+  assert.match(x, /<string>\/opt\/node\/bin\/node<\/string>\s*<string>\/path\/to\/claudevin\/bin\/agentctl\.mjs<\/string>\s*<string>poll<\/string>/);
   assert.match(x, /<key>StartInterval<\/key>\s*<integer>300<\/integer>/);
   assert.doesNotMatch(x, /KeepAlive/);
   assert.match(x, /<key>PATH<\/key>\s*<string>\/opt\/node\/bin:/);
   assert.match(x, /\/opt\/homebrew\/bin/);
-  assert.match(x, /<key>SWE_AGENT_STATE<\/key>\s*<string>\/path\/to\/state<\/string>/);
-  assert.match(x, /<key>WorkingDirectory<\/key>\s*<string>\/path\/to\/claude-swe-agent<\/string>/);
+  assert.match(x, /<key>CLAUDEVIN_STATE<\/key>\s*<string>\/path\/to\/state<\/string>/);
+  assert.match(x, /<key>WorkingDirectory<\/key>\s*<string>\/path\/to\/claudevin<\/string>/);
 });
 
 test("worker plist: RunAtLoad, KeepAlive, ThrottleInterval 30, daemon", () => {
@@ -48,8 +48,8 @@ test("plists escape XML in paths", () => {
 });
 
 test("plists are well formed enough: balanced dict/array and ASCII only", () => {
-  const { router, worker } = renderAll(P);
-  for (const { plist } of [router, worker]) {
+  const { router, worker, factory } = renderAll(P);
+  for (const { plist } of [router, worker, factory]) {
     assert.equal((plist.match(/<dict>/g) || []).length, (plist.match(/<\/dict>/g) || []).length);
     assert.equal((plist.match(/<array>/g) || []).length, (plist.match(/<\/array>/g) || []).length);
     assert.match(plist, /^<\?xml/);
@@ -61,8 +61,8 @@ test("plists are well formed enough: balanced dict/array and ASCII only", () => 
 test("secrets are never embedded", () => {
   assert.throws(() => renderPlist("l", ["/bin/x"], { workingDir: "/w", logDir: "/l", envVars: { GH_TOKEN: "x" } }), /no secrets/);
   assert.throws(() => renderPlist("l", ["/bin/x"], { workingDir: "/w", logDir: "/l", envVars: { ["ANTHROPIC" + "_API_KEY"]: "x" } }), /no secrets/);
-  const { router, worker } = renderAll(P);
-  for (const { plist } of [router, worker]) assert.doesNotMatch(plist, /TOKEN|API_KEY|SECRET|PASSWORD/i);
+  const { router, worker, factory } = renderAll(P);
+  for (const { plist } of [router, worker, factory]) assert.doesNotMatch(plist, /TOKEN|API_KEY|SECRET|PASSWORD/i);
 });
 
 test("renderPlist defaults PATH from the program and validates input", () => {
@@ -70,4 +70,12 @@ test("renderPlist defaults PATH from the program and validates input", () => {
   assert.match(x, /<key>PATH<\/key>\s*<string>\/x:/);
   assert.throws(() => renderPlist("", ["a"], { workingDir: "/w", logDir: "/l" }));
   assert.throws(() => renderPlist("l", ["a"], {}));
+});
+
+test("factory plist: hourly agentctl factory --once, no KeepAlive", () => {
+  const { factory } = renderAll(P);
+  assert.equal(factory.label, FACTORY_LABEL);
+  assert.match(factory.plist, /agentctl\.mjs<\/string>\s*<string>factory<\/string>\s*<string>--once<\/string>/);
+  assert.match(factory.plist, /<key>StartInterval<\/key>\s*<integer>3600<\/integer>/);
+  assert.doesNotMatch(factory.plist, /KeepAlive/);
 });

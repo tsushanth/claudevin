@@ -242,7 +242,7 @@ export function renderHtml(report) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>claude-swe-agent report</title>
+<title>claudevin report</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -294,7 +294,7 @@ footer { color: var(--muted); font-size: 0.875rem; margin-top: 32px; }
 </head>
 <body>
 <main>
-<h1>claude-swe-agent report</h1>
+<h1>claudevin report</h1>
 <p class="caption">${esc(CAPTION)} Merge rate is merged PRs divided by merged plus closed-unmerged PRs. A dash means none of those have happened yet.</p>
 <section aria-labelledby="totals-h">
 <h2 id="totals-h">Totals</h2>

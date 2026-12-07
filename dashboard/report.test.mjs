@@ -98,7 +98,7 @@ test("writeReport writes the file using injected sources", async () => {
   try {
     const out = await writeReport(path.join(dir, "sub", "r.html"), { readEvents: () => events, list: () => [], now: NOW });
     assert.ok(fs.existsSync(out));
-    assert.match(fs.readFileSync(out, "utf8"), /claude-swe-agent report/);
+    assert.match(fs.readFileSync(out, "utf8"), /claudevin report/);
     const def = await writeReport(undefined, { readEvents: () => [], list: () => [], stateDir: () => dir, now: NOW });
     assert.equal(def, path.join(dir, "report.html"));
   } finally {

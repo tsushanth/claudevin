@@ -27,7 +27,7 @@ Only content authored by a login in the repo's `allowed_actors` (case-insensitiv
 - Comments: the comment author must be allowed and the body must contain the token `@claude` (case-insensitive, word boundary, so `@claude-bot` and `me@claude.com` do not count). A comment from an allowed actor on a stranger's issue uses only the comment text; the issue title and body are left out.
 - Review and lesson tasks require the PR head to be a branch in the same repo (no fork PRs, since a fork can use any branch name) and the PR author to be allowed. This means the GitHub account that opens the agent's PRs must be listed in `allowed_actors`.
 - Skip records carry logins and ids, never bodies.
-- Comments and reviews that contain a marker starting with `<!-- claude-swe-agent:` are treated as the harness's own output and never trigger work. The reviewer must put `<!-- claude-swe-agent:review -->` in every review body; the router uses it to know a PR was reviewed at a given sha. Other worker comments (such as the "PR opened" note) should start with `<!-- claude-swe-agent:note -->` so they cannot loop.
+- Comments and reviews that contain a marker starting with `<!-- claudevin:` are treated as the harness's own output and never trigger work. The reviewer must put `<!-- claudevin:review -->` in every review body; the router uses it to know a PR was reviewed at a given sha. Other worker comments (such as the "PR opened" note) should start with `<!-- claudevin:note -->` so they cannot loop.
 - Re-labeling is handled per labeling event: the harness commenting on an issue bumps `updated_at` but does not create a new task. A new `labeled` event by an allowed actor does.
 
 ## Limits
@@ -43,7 +43,7 @@ Priorities (higher is claimed first): comment 7, issue 5, review 4, lesson 2, wi
 
 ## State
 
-`<stateDir>/router.json` (default `~/.claude-swe-agent/router.json`), written atomically (temp file then rename). Per repo: `since` watermark, comment watermark, handled comment ids, handled issue labeling events and update stamps, last wiki ISO week, seen merged and closed PR numbers, lessons enqueued, reviewed head sha per PR. Lists are capped at 500 entries. Delete the file to start fresh; the first poll then looks back 24 hours for comments and 7 days for merged or closed PRs, and picks up every currently labeled open issue.
+`<stateDir>/router.json` (default `~/.claudevin/router.json`), written atomically (temp file then rename). Per repo: `since` watermark, comment watermark, handled comment ids, handled issue labeling events and update stamps, last wiki ISO week, seen merged and closed PR numbers, lessons enqueued, reviewed head sha per PR. Lists are capped at 500 entries. Delete the file to start fresh; the first poll then looks back 24 hours for comments and 7 days for merged or closed PRs, and picks up every currently labeled open issue.
 
 ## Skip reasons
 
@@ -59,7 +59,7 @@ node router/install-launchd.mjs --install     # write ~/Library/LaunchAgents and
 node router/install-launchd.mjs --uninstall
 ```
 
-Options: `--repo-dir`, `--node`, `--state-dir`. Two jobs are created: `com.claude-swe-agent.router` (every 300 s) and `com.claude-swe-agent.worker` (RunAtLoad, KeepAlive, ThrottleInterval 30). The plists set `PATH` to the directory of the node binary plus common Homebrew and system directories, and contain no secrets. `gh` and `claude` must already be logged in as the same user; launchd agents can use the login keychain only while that user is logged in.
+Options: `--repo-dir`, `--node`, `--state-dir`. Two jobs are created: `com.claudevin.router` (every 300 s) and `com.claudevin.worker` (RunAtLoad, KeepAlive, ThrottleInterval 30). The plists set `PATH` to the directory of the node binary plus common Homebrew and system directories, and contain no secrets. `gh` and `claude` must already be logged in as the same user; launchd agents can use the login keychain only while that user is logged in.
 
 Linux: see `docs/systemd/` for a user service (worker) and timer (router poll).
 

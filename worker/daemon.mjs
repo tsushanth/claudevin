@@ -7,7 +7,7 @@ import * as guardLib from "../lib/guard.mjs";
 import * as ledgerLib from "../lib/ledger.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import { runTask as realRunTask } from "./run-task.mjs";
-import { runClaude as realRunClaude } from "./claude-runner.mjs";
+import { runLLM } from "../llm/index.mjs";
 import { run as realRun } from "../lib/exec.mjs";
 import * as githubLib from "../lib/github.mjs";
 
@@ -31,7 +31,7 @@ async function fillDeps(deps = {}) {
   d.github ??= githubLib;
   d.run ??= realRun;
   d.runTask ??= realRunTask;
-  d.runClaude ??= (opts, cd) => realRunClaude(opts, { ...cd, run: d.run, claudeBin: d.claudeBin });
+  d.runClaude ??= (opts, cd) => runLLM(opts, { ...cd, run: d.run, claudeBin: d.claudeBin, config: d.config });
   d.config ??= loadConfig();
   d.log ??= (msg) => process.stderr.write(`[worker] ${msg}\n`);
   d.knowledge ??= {};

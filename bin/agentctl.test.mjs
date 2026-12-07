@@ -34,7 +34,7 @@ before(() => {
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 function run(args, extraEnv = {}) {
-  const env = { ...process.env, SWE_AGENT_STATE: stateDir, SWE_AGENT_CONFIG: cfgFile, NO_COLOR: "1", ...extraEnv };
+  const env = { ...process.env, CLAUDEVIN_STATE: stateDir, CLAUDEVIN_CONFIG: cfgFile, NO_COLOR: "1", ...extraEnv };
   const r = spawnSync(process.execPath, [BIN, ...args], { env, encoding: "utf8" });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
@@ -130,8 +130,8 @@ test("report writes a self-contained html file", () => {
 });
 
 test("config-check prints green summary when everything is present", async () => {
-  const prev = process.env.SWE_AGENT_CONFIG;
-  process.env.SWE_AGENT_CONFIG = cfgFile;
+  const prev = process.env.CLAUDEVIN_CONFIG;
+  process.env.CLAUDEVIN_CONFIG = cfgFile;
   try {
     const c = capture({ exec: () => ({ code: 0, stdout: "", stderr: "" }), which: (b) => `/usr/local/bin/${b}` });
     const code = await main(["config-check"], c.io);
@@ -143,14 +143,14 @@ test("config-check prints green summary when everything is present", async () =>
     assert.match(text, /gh is signed in/);
     assert.match(text, /all good/);
   } finally {
-    if (prev === undefined) delete process.env.SWE_AGENT_CONFIG;
-    else process.env.SWE_AGENT_CONFIG = prev;
+    if (prev === undefined) delete process.env.CLAUDEVIN_CONFIG;
+    else process.env.CLAUDEVIN_CONFIG = prev;
   }
 });
 
 test("config-check goes red when gh or claude is missing", async () => {
-  const prev = process.env.SWE_AGENT_CONFIG;
-  process.env.SWE_AGENT_CONFIG = cfgFile;
+  const prev = process.env.CLAUDEVIN_CONFIG;
+  process.env.CLAUDEVIN_CONFIG = cfgFile;
   try {
     const c = capture({ exec: () => ({ code: 1, stdout: "", stderr: "" }), which: () => null });
     const code = await main(["config-check"], c.io);
@@ -160,24 +160,24 @@ test("config-check goes red when gh or claude is missing", async () => {
     assert.match(text, /\[FAIL\] claude not found/);
     assert.match(text, /2 problem/);
   } finally {
-    if (prev === undefined) delete process.env.SWE_AGENT_CONFIG;
-    else process.env.SWE_AGENT_CONFIG = prev;
+    if (prev === undefined) delete process.env.CLAUDEVIN_CONFIG;
+    else process.env.CLAUDEVIN_CONFIG = prev;
   }
 });
 
 test("config-check reports a broken config file as red", async () => {
   const bad = path.join(dir, "bad.json");
   fs.writeFileSync(bad, "{not json");
-  const prev = process.env.SWE_AGENT_CONFIG;
-  process.env.SWE_AGENT_CONFIG = bad;
+  const prev = process.env.CLAUDEVIN_CONFIG;
+  process.env.CLAUDEVIN_CONFIG = bad;
   try {
     const c = capture({ exec: () => ({ code: 0 }), which: () => "/bin/claude" });
     const code = await main(["config-check"], c.io);
     assert.equal(code, 1);
     assert.match(c.out.join("\n"), /\[FAIL\] config:/);
   } finally {
-    if (prev === undefined) delete process.env.SWE_AGENT_CONFIG;
-    else process.env.SWE_AGENT_CONFIG = prev;
+    if (prev === undefined) delete process.env.CLAUDEVIN_CONFIG;
+    else process.env.CLAUDEVIN_CONFIG = prev;
   }
 });
 

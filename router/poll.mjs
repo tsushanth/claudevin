@@ -10,9 +10,9 @@ import path from "node:path";
 import { isoWeekKey, shouldRunWeekly } from "./schedules.mjs";
 
 /** Marker the reviewer includes in every review body it posts. */
-export const REVIEW_MARKER = "<!-- claude-swe-agent:review -->";
+export const REVIEW_MARKER = "<!-- claudevin:review -->";
 /** Any comment or review body starting a marker with this prefix came from the harness. */
-export const HARNESS_MARKER_PREFIX = "<!-- claude-swe-agent:";
+export const HARNESS_MARKER_PREFIX = "<!-- claudevin:";
 
 const MENTION_RE = /(?<![\w@])@claude(?![\w-])/i;
 const MAX_TRACKED = 500;
@@ -56,7 +56,7 @@ function slugify(text, fallback) {
 // ---------------------------------------------------------------- state file
 
 function defaultStateDir() {
-  return process.env.SWE_AGENT_STATE || path.join(os.homedir(), ".claude-swe-agent");
+  return process.env.CLAUDEVIN_STATE || path.join(os.homedir(), ".claudevin");
 }
 
 function emptyRepoState() {
