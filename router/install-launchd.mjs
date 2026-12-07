@@ -53,7 +53,7 @@ const s = (v) => `<string>${xmlEscape(v)}</string>`;
  *   intervalSec -> StartInterval. keepAlive -> RunAtLoad + KeepAlive.
  * @returns {string}
  */
-export function renderPlist(label, programArgs, { intervalSec, keepAlive, throttle, workingDir, logDir, envVars = {} } = {}) {
+export function renderPlist(label, programArgs, { intervalSec, keepAlive, throttle, nice, workingDir, logDir, envVars = {} } = {}) {
   if (!label || !Array.isArray(programArgs) || !programArgs.length) throw new Error("renderPlist: label and programArgs are required");
   if (!workingDir || !logDir) throw new Error("renderPlist: workingDir and logDir are required");
   for (const k of Object.keys(envVars)) {
@@ -69,6 +69,8 @@ export function renderPlist(label, programArgs, { intervalSec, keepAlive, thrott
   if (intervalSec) out.push(`  <key>StartInterval</key>\n  <integer>${Math.trunc(intervalSec)}</integer>`);
   if (keepAlive) out.push("  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>");
   if (throttle) out.push(`  <key>ThrottleInterval</key>\n  <integer>${Math.trunc(throttle)}</integer>`);
+  // Low priority so a shared machine (for example a Mac mini running other jobs) is not starved.
+  if (nice) out.push(`  <key>Nice</key>\n  <integer>${Math.trunc(nice)}</integer>\n  <key>ProcessType</key>\n  <string>Background</string>`);
   out.push(`  <key>StandardOutPath</key>\n  ${s(path.join(logDir, `${label}.out.log`))}`);
   out.push(`  <key>StandardErrorPath</key>\n  ${s(path.join(logDir, `${label}.err.log`))}`);
   out.push("</dict>", "</plist>", "");
@@ -83,7 +85,10 @@ export function renderPlist(label, programArgs, { intervalSec, keepAlive, thrott
 export function renderAll({ repoDir, nodePath, stateDir }) {
   const logDir = path.join(stateDir, "logs");
   const envVars = { PATH: buildPath(nodePath), CLAUDEVIN_STATE: stateDir };
-  const common = { workingDir: repoDir, logDir, envVars };
+  // Non-secret pass-through: a custom claude binary (for example a multi-account wrapper) and a config path.
+  for (const k of ["CLAUDE_BIN", "CLAUDEVIN_CONFIG"]) if (process.env[k]) envVars[k] = process.env[k];
+  const nice = Number(process.env.CLAUDEVIN_NICE ?? 10);
+  const common = { workingDir: repoDir, logDir, envVars, ...(nice > 0 ? { nice } : {}) };
   return {
     router: {
       label: ROUTER_LABEL,

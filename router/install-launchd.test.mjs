@@ -79,3 +79,19 @@ test("factory plist: long-running agentctl factory loop (interval = factory.tick
   assert.match(factory.plist, /KeepAlive/);
   assert.doesNotMatch(factory.plist, /StartInterval/);
 });
+
+test("jobs run at low priority by default and pass CLAUDE_BIN through when set", () => {
+  const prev = process.env.CLAUDE_BIN;
+  process.env.CLAUDE_BIN = "/opt/wrapper/claude";
+  try {
+    const { worker, router, factory } = renderAll(P);
+    for (const { plist } of [worker, router, factory]) {
+      assert.match(plist, /<key>Nice<\/key>\s*<integer>10<\/integer>/);
+      assert.match(plist, /<key>ProcessType<\/key>\s*<string>Background<\/string>/);
+      assert.match(plist, /<key>CLAUDE_BIN<\/key>\s*<string>\/opt\/wrapper\/claude<\/string>/);
+    }
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_BIN;
+    else process.env.CLAUDE_BIN = prev;
+  }
+});
