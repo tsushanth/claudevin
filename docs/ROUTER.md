@@ -12,6 +12,7 @@ For every enabled repo in `config/repos.json`:
 |-------|-----------|------------|
 | Open issue with the repo `label`, applied by an allowed actor, written by an allowed author | `issue` | `issue:<repo>#<n>:<updated_at>` |
 | Issue or PR comment from an allowed actor containing `@claude` | `comment` | `comment:<repo>#<comment id>` |
+| Inline review comment (on a diff line) from an allowed actor containing `@claude`, on an open agent PR | `comment` (continues the PR branch; body includes file path and line) | `review-comment:<repo>#<comment id>` |
 | Open PR on a `reviewer.branch_prefixes` branch, not yet reviewed at its head sha | `review` | `review:<repo>#<pr>:<head sha>` |
 | PR on those branches merged since the last poll | `lesson` (plus ledger `pr_merged`) | `lesson:<repo>#<pr>` |
 | PR on those branches closed without merging | ledger `pr_closed` only | n/a |

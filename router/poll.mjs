@@ -62,7 +62,7 @@ function defaultStateDir() {
 }
 
 function emptyRepoState() {
-  return { since: null, comments_since: null, comments: [], issues: {}, wiki_week: null, merged: [], closed: [], lessons: [], reviews: {} };
+  return { since: null, comments_since: null, comments: [], review_comments_since: null, review_comments: [],issues: {}, wiki_week: null, merged: [], closed: [], lessons: [], reviews: {} };
 }
 
 /**
@@ -256,26 +256,9 @@ async function pollComments(ctx, repo, rc, rs, result, prefixes, startedAt) {
     let spec;
     let source;
     if (issue.pull_request) {
-      const pr = await github.getPull(repo, n, ghDeps);
-      const head = pr?.head;
-      if (!pr || pr.state !== "open") {
-        result.skipped.push({ reason: "target_closed", ...ref });
-        continue;
-      }
-      if (!agentBranch(head?.ref, prefixes) || head?.repo?.full_name !== repo) {
-        result.skipped.push({ reason: "not_agent_pr", ...ref });
-        continue;
-      }
-      if (!isAllowed(pr.user?.login, rc.allowed_actors)) {
-        result.skipped.push({ reason: "issue_author_not_allowed", actor: pr.user?.login ?? null, ...ref });
-        continue;
-      }
-      spec = {
-        title: `Follow up on PR #${n}: ${pr.title}`,
-        body: `${body}\n\n---\nPull request #${n} description:\n${pr.body || ""}`,
-        branch_hint: head.ref,
-        continue_branch: head.ref,
-      };
+      const pr = await openAgentPull(ctx, repo, n, rc, prefixes, result, ref);
+      if (!pr) continue;
+      spec = prFollowUpSpec(pr, n, body);
       source = { type: "pr", number: n, url: pr.html_url || issue.html_url, actor: login };
     } else {
       // Issue text is only used when its author is allowed too.
@@ -297,6 +280,73 @@ async function pollComments(ctx, repo, rc, rs, result, prefixes, startedAt) {
   // Advance the watermark to poll start (minus overlap). If an enqueue was
   // deferred (cap or quota), keep the old watermark so it retries next poll.
   if (allOk) rs.comments_since = new Date(startedAt.getTime() - 60000).toISOString();
+}
+
+/** The PR when it is open, on an agent branch of this repo and by an allowed author; else null (skip recorded). */
+async function openAgentPull(ctx, repo, n, rc, prefixes, result, ref) {
+  const pr = await ctx.github.getPull(repo, n, ctx.ghDeps);
+  const head = pr?.head;
+  if (!pr || pr.state !== "open") {
+    result.skipped.push({ reason: "target_closed", ...ref });
+    return null;
+  }
+  if (!agentBranch(head?.ref, prefixes) || head?.repo?.full_name !== repo) {
+    result.skipped.push({ reason: "not_agent_pr", ...ref });
+    return null;
+  }
+  if (!isAllowed(pr.user?.login, rc.allowed_actors)) {
+    result.skipped.push({ reason: "issue_author_not_allowed", actor: pr.user?.login ?? null, ...ref });
+    return null;
+  }
+  return pr;
+}
+
+function prFollowUpSpec(pr, n, text) {
+  return {
+    title: `Follow up on PR #${n}: ${pr.title}`,
+    body: `${text}\n\n---\nPull request #${n} description:\n${pr.body || ""}`,
+    branch_hint: pr.head.ref,
+    continue_branch: pr.head.ref,
+  };
+}
+
+// Inline review comments on PR diff lines. Separate watermark and id list from
+// conversation comments so neither flow can move the other's position.
+async function pollReviewComments(ctx, repo, rc, rs, result, prefixes, startedAt) {
+  const since = rs.review_comments_since || rs.since || new Date(startedAt.getTime() - DAY_MS).toISOString();
+  const comments = await ctx.api(`repos/${repo}/pulls/comments?since=${encodeURIComponent(since)}&sort=updated&direction=asc&per_page=100`);
+  let allOk = true;
+  for (const c of Array.isArray(comments) ? comments : []) {
+    const body = typeof c.body === "string" ? c.body : "";
+    if (!hasMention(body) || body.includes(HARNESS_MARKER_PREFIX)) continue;
+    if (rs.review_comments.includes(c.id)) continue;
+    const n = Number(String(c.pull_request_url || "").match(/\/pulls\/(\d+)$/)?.[1]);
+    const ref = { repo, comment_id: c.id, number: Number.isFinite(n) ? n : null };
+    const login = c.user?.login;
+    if (!isAllowed(login, rc.allowed_actors)) {
+      result.skipped.push({ reason: "actor_not_allowed", actor: login ?? null, ...ref });
+      continue;
+    }
+    if (!Number.isFinite(n)) {
+      result.skipped.push({ reason: "bad_issue_url", ...ref });
+      continue;
+    }
+    const pr = await openAgentPull(ctx, repo, n, rc, prefixes, result, ref);
+    if (!pr) continue;
+    const line = c.line ?? c.original_line ?? null;
+    const where = `Inline review comment on ${c.path || "(unknown file)"}${line != null ? ` line ${line}` : ""}`;
+    const spec = prFollowUpSpec(pr, n, `${where}:\n${body}`);
+    const source = { type: "pr", number: n, url: c.html_url || pr.html_url, actor: login };
+    const out = await tryEnqueue(
+      ctx,
+      result,
+      { kind: "comment", repo, priority: PRIORITY.comment, dedupe_key: `review-comment:${repo}#${c.id}`, source, spec },
+      ref,
+    );
+    if (out.handled) remember(rs.review_comments, c.id);
+    else allOk = false;
+  }
+  if (allOk) rs.review_comments_since = new Date(startedAt.getTime() - 60000).toISOString();
 }
 
 async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
@@ -429,6 +479,7 @@ export async function pollOnce(deps = {}) {
     try {
       await pollIssues(ctx, repo, rc, rs, result);
       await pollComments(ctx, repo, rc, rs, result, prefixes, startedAt);
+      await pollReviewComments(ctx, repo, rc, rs, result, prefixes, startedAt);
       await pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt);
       await pollWiki(ctx, repo, rc, rs, result, startedAt);
       // Advance the watermark only when nothing was deferred by cap or quota.

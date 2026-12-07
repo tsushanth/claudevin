@@ -53,6 +53,7 @@ function world() {
       return ok(w.issues.filter((i) => (i.labels || []).some((l) => l.name === params.get("labels")) && i.state === params.get("state")));
     }
     if (rest === "/issues/comments") return ok(w.comments);
+    if (rest === "/pulls/comments") return ok(w.reviewComments || []);
     if ((m = rest.match(/^\/issues\/(\d+)\/events$/))) return ok(w.events[m[1]] || []);
     if ((m = rest.match(/^\/issues\/(\d+)$/))) {
       const it = byNum(Number(m[1]));
@@ -235,6 +236,37 @@ test("comment on an agent PR continues the PR branch; non-agent PR is skipped", 
   assert.equal(t.source.number, 10);
   assert.equal(t.spec.branch_hint, "claude/issue-fix-abc");
   assert.equal(t.spec.continue_branch, "claude/issue-fix-abc");
+});
+
+test("inline review comments on agent PRs continue the branch with file and line; others skipped; once", async () => {
+  const w = world();
+  addPr(w, { n: 20, ref: "claude/issue-x" });
+  addPr(w, { n: 21, ref: "feature/human" });
+  addPr(w, { n: 22, ref: "claude/forked", head_repo: "mallory/widgets" });
+  const rc = (id, n, user, body) => ({ id, body, user: { login: user }, path: "src/a.js", line: 42, pull_request_url: `https://api.github.com/repos/${REPO}/pulls/${n}` });
+  w.reviewComments = [
+    rc(2001, 20, "alice", "@claude handle null here"),
+    rc(2002, 20, "mallory", `@claude ${INJECTION}`),
+    rc(2003, 21, "alice", "@claude fix"),
+    rc(2004, 22, "alice", "@claude fix"),
+    rc(2005, 20, "alice", `${REVIEW_MARKER} @claude note`),
+    rc(2006, 20, "alice", "no mention"),
+  ];
+  const cfg = mkConfig({ reviewer: false });
+  const r = await poll(w, cfg);
+  assert.equal(r.enqueued.length, 1);
+  assert.deepEqual(reasons(r).sort(), ["actor_not_allowed", "not_agent_pr", "not_agent_pr"]);
+  const [t] = tasks();
+  assert.equal(t.kind, "comment");
+  assert.equal(t.dedupe_key, `review-comment:${REPO}#2001`);
+  assert.equal(t.source.number, 20);
+  assert.equal(t.spec.continue_branch, "claude/issue-x");
+  assert.match(t.spec.body, /src\/a\.js line 42/);
+  assert.match(t.spec.body, /handle null here/);
+  assert.equal(JSON.stringify(tasks()).includes("SENTINEL_INJECTION_42"), false);
+  const r2 = await poll(w, cfg);
+  assert.deepEqual(r2.enqueued, []);
+  assert.equal(tasks().length, 1);
 });
 
 test("harness-marked comments never trigger work", async () => {
