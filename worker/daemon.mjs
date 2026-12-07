@@ -142,6 +142,15 @@ async function notifyParent(task, d) {
   }
 }
 
+// Seconds between passes come from config.schedule.worker_seconds (default 30), re-read each time.
+function loopDelayMs() {
+  try {
+    return loadConfig().schedule.worker_seconds * 1000;
+  } catch {
+    return LOOP_MS;
+  }
+}
+
 /**
  * Entry point. `--once` runs a single pass; otherwise loops every 30 seconds
  * until SIGTERM or SIGINT, finishing the current pass first.
@@ -169,7 +178,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       }
       if (once || stop) break;
       await new Promise((resolve) => {
-        const t = setTimeout(resolve, deps.loopMs ?? LOOP_MS);
+        const t = setTimeout(resolve, deps.loopMs ?? loopDelayMs());
         wake = () => {
           clearTimeout(t);
           resolve();

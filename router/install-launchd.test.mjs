@@ -15,14 +15,14 @@ test("buildPath includes node dir and homebrew paths", () => {
   assert.ok(p.includes("/usr/local/bin"));
 });
 
-test("router plist: interval job running agentctl poll", () => {
+test("router plist: long-running agentctl poll --loop (interval comes from config)", () => {
   const { router } = renderAll(P);
   assert.equal(router.label, ROUTER_LABEL);
   const x = router.plist;
   assert.match(x, /<key>Label<\/key>\s*<string>com\.claudevin\.router<\/string>/);
-  assert.match(x, /<string>\/opt\/node\/bin\/node<\/string>\s*<string>\/path\/to\/claudevin\/bin\/agentctl\.mjs<\/string>\s*<string>poll<\/string>/);
-  assert.match(x, /<key>StartInterval<\/key>\s*<integer>300<\/integer>/);
-  assert.doesNotMatch(x, /KeepAlive/);
+  assert.match(x, /<string>\/opt\/node\/bin\/node<\/string>\s*<string>\/path\/to\/claudevin\/bin\/agentctl\.mjs<\/string>\s*<string>poll<\/string>\s*<string>--loop<\/string>/);
+  assert.match(x, /KeepAlive/);
+  assert.doesNotMatch(x, /StartInterval/);
   assert.match(x, /<key>PATH<\/key>\s*<string>\/opt\/node\/bin:/);
   assert.match(x, /\/opt\/homebrew\/bin/);
   assert.match(x, /<key>CLAUDEVIN_STATE<\/key>\s*<string>\/path\/to\/state<\/string>/);
@@ -72,10 +72,10 @@ test("renderPlist defaults PATH from the program and validates input", () => {
   assert.throws(() => renderPlist("l", ["a"], {}));
 });
 
-test("factory plist: hourly agentctl factory --once, no KeepAlive", () => {
+test("factory plist: long-running agentctl factory loop (interval = factory.tick_minutes)", () => {
   const { factory } = renderAll(P);
   assert.equal(factory.label, FACTORY_LABEL);
-  assert.match(factory.plist, /agentctl\.mjs<\/string>\s*<string>factory<\/string>\s*<string>--once<\/string>/);
-  assert.match(factory.plist, /<key>StartInterval<\/key>\s*<integer>3600<\/integer>/);
-  assert.doesNotMatch(factory.plist, /KeepAlive/);
+  assert.match(factory.plist, /agentctl\.mjs<\/string>\s*<string>factory<\/string>\s*<\/array>/);
+  assert.match(factory.plist, /KeepAlive/);
+  assert.doesNotMatch(factory.plist, /StartInterval/);
 });

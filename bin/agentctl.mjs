@@ -12,7 +12,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const USAGE = `usage: agentctl <command> [options]
 
 commands:
-  poll                           look for new work on GitHub once
+  poll [--loop]                  look for new work on GitHub once (--loop: keep polling every schedule.poll_seconds)
+  turbo [on|off|status] [--until HH:MM|ISO] [--concurrency N] [--runs N] [--poll S] [--worker S] [--tick M]
+                                 run at maximum frequency until a deadline, then fall back by itself
   work [--once]                  run the worker (loop, or one pass with --once)
   queue [--status <status>]      list tasks
   enqueue <repo> <title> [--body <text>]
@@ -120,11 +122,81 @@ function fmtTask(t) {
 }
 
 async function cmdPoll(args, io) {
-  parseArgs(args, {});
+  const { flags } = parseArgs(args, { loop: "bool" });
   const { pollOnce } = await loadModule("router/poll.mjs", io);
-  const r = await pollOnce();
-  io.out(`poll: enqueued ${r?.enqueued?.length ?? 0}, skipped ${r?.skipped?.length ?? 0}`);
-  for (const s of r?.skipped ?? []) io.out(`  skipped: ${s.reason ?? "unknown"}`);
+  const cfgMod = flags.loop ? await loadModule("lib/config.mjs", io) : null;
+  let stop = false;
+  const onSig = () => {
+    stop = true;
+  };
+  if (flags.loop) for (const s of ["SIGINT", "SIGTERM"]) process.once(s, onSig);
+  do {
+    try {
+      const r = await pollOnce();
+      io.out(`poll: enqueued ${r?.enqueued?.length ?? 0}, skipped ${r?.skipped?.length ?? 0}`);
+      for (const s of r?.skipped ?? []) io.out(`  skipped: ${s.reason ?? "unknown"}`);
+    } catch (err) {
+      if (!flags.loop) throw err;
+      io.err(`poll failed: ${String(err?.message ?? err).slice(0, 200)}`);
+    }
+    if (!flags.loop) break;
+    let seconds = 300;
+    try {
+      seconds = cfgMod.loadConfig().schedule.poll_seconds;
+    } catch {
+      // keep the default
+    }
+    for (let waited = 0; waited < seconds && !stop; waited += 1) await new Promise((r) => setTimeout(r, 1000));
+  } while (!stop);
+  return 0;
+}
+
+/** "23:30" means today at 23:30 local time (tomorrow if already past); otherwise an ISO date. */
+export function parseUntil(text, now = new Date()) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(text || "").trim());
+  if (m) {
+    const d = new Date(now);
+    d.setHours(Number(m[1]), Number(m[2]), 0, 0);
+    if (d <= now) d.setDate(d.getDate() + 1);
+    return d;
+  }
+  const d = new Date(text);
+  if (Number.isNaN(d.getTime())) throw new UsageError(`cannot read --until ${JSON.stringify(text)} (use HH:MM or an ISO time)`);
+  return d;
+}
+
+async function cmdTurbo(args, io) {
+  const { flags, positional } = parseArgs(args, { until: "string", concurrency: "string", runs: "string", poll: "string", worker: "string", tick: "string" });
+  const ov = await loadModule("lib/overrides.mjs", io);
+  const sub = positional[0] || "on";
+  if (sub === "off") {
+    ov.clearOverrides();
+    io.out("turbo: off (configured rates are back in effect)");
+    return 0;
+  }
+  if (sub === "status") {
+    const o = ov.readOverrides();
+    io.out(o ? `turbo: ON until ${o.until}\n${JSON.stringify(o.values, null, 2)}` : "turbo: off");
+    return 0;
+  }
+  if (sub !== "on") throw new UsageError("turbo takes on, off or status");
+  const values = { ...ov.TURBO_DEFAULTS };
+  const num = (v, name) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) throw new UsageError(`--${name} must be a positive number`);
+    return n;
+  };
+  if (flags.concurrency) values["limits.max_concurrent"] = num(flags.concurrency, "concurrency");
+  if (flags.runs) values["limits.max_runs_per_day"] = num(flags.runs, "runs");
+  if (flags.poll) values["schedule.poll_seconds"] = num(flags.poll, "poll");
+  if (flags.worker) values["schedule.worker_seconds"] = num(flags.worker, "worker");
+  if (flags.tick) values["factory.tick_minutes"] = num(flags.tick, "tick");
+  const until = flags.until ? parseUntil(flags.until) : parseUntil("23:59");
+  ov.writeOverrides({ until, values });
+  const o = ov.readOverrides();
+  io.out(`turbo: ON until ${o.until} (local ${new Date(o.until).toString()})`);
+  io.out(JSON.stringify(o.values, null, 2));
+  io.out("Running jobs pick this up on their next cycle; no restart needed. Undo early with: agentctl turbo off");
   return 0;
 }
 
@@ -387,6 +459,8 @@ export async function main(argv, overrides = {}) {
         return cmd === undefined ? 2 : 0;
       case "poll":
         return await cmdPoll(rest, io);
+      case "turbo":
+        return await cmdTurbo(rest, io);
       case "work":
         return await cmdWork(rest, io);
       case "queue":

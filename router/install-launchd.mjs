@@ -87,16 +87,16 @@ export function renderAll({ repoDir, nodePath, stateDir }) {
   return {
     router: {
       label: ROUTER_LABEL,
-      plist: renderPlist(ROUTER_LABEL, [nodePath, path.join(repoDir, "bin", "agentctl.mjs"), "poll"], { ...common, intervalSec: 300 }),
+      plist: renderPlist(ROUTER_LABEL, [nodePath, path.join(repoDir, "bin", "agentctl.mjs"), "poll", "--loop"], { ...common, keepAlive: true, throttle: 30 }),
     },
     worker: {
       label: WORKER_LABEL,
       plist: renderPlist(WORKER_LABEL, [nodePath, path.join(repoDir, "worker", "daemon.mjs")], { ...common, keepAlive: true, throttle: 30 }),
     },
-    // The factory tick: scouts, planner, release policy, learning. Hourly; safe to overlap (lock file).
+    // The factory loop: scouts, planner, release policy, learning, every factory.tick_minutes (re-read each cycle); a lock file makes overlap safe.
     factory: {
       label: FACTORY_LABEL,
-      plist: renderPlist(FACTORY_LABEL, [nodePath, path.join(repoDir, "bin", "agentctl.mjs"), "factory", "--once"], { ...common, intervalSec: 3600 }),
+      plist: renderPlist(FACTORY_LABEL, [nodePath, path.join(repoDir, "bin", "agentctl.mjs"), "factory"], { ...common, keepAlive: true, throttle: 30 }),
     },
   };
 }
