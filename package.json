@@ -1,0 +1,9 @@
+{
+  "name": "claude-swe-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Issue to draft PR agent harness on Claude Code. Zero dependencies, Node 22+.",
+  "scripts": { "test": "node --test --test-concurrency=1 'lib/*.test.mjs' 'worker/*.test.mjs' 'router/*.test.mjs' 'knowledge/*.test.mjs' 'fanout/*.test.mjs' 'dashboard/*.test.mjs' 'test/*.test.mjs'" },
+  "engines": { "node": ">=22" }
+}

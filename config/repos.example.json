@@ -1,0 +1,19 @@
+{
+  "owner_login": "tsushanth",
+  "limits": { "max_concurrent": 1, "max_runs_per_day": 6, "max_turns": 40, "timeout_min": 20, "quota_pause_hours": 6 },
+  "repos": {
+    "tsushanth/swe-agent-sandbox": {
+      "enabled": true,
+      "default_branch": "main",
+      "label": "claude-agent",
+      "allowed_actors": ["tsushanth"],
+      "setup_commands": [["npm", "ci"]],
+      "test_commands": [["npm", "test"]],
+      "allowed_bash": ["npm test", "npm run test", "npm run typecheck", "npm ci", "node", "git status", "git diff", "git log", "git add", "git commit"],
+      "deny_paths": [".github/", "**/.env*", "**/*.pem", "**/*.key", "wrangler.toml", "migrations/"],
+      "max_diff_lines": 150,
+      "wiki": { "enabled": true, "cron": "weekly" },
+      "reviewer": { "enabled": true, "branch_prefixes": ["claude/"] }
+    }
+  }
+}
