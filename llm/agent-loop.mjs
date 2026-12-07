@@ -149,7 +149,6 @@ export async function agentLoop({ opts, transport, providerCfg = {}, deps = {} }
         ac.abort();
         resolve({ __timeout: true });
       }, opts.timeoutMs);
-      timer.unref?.();
     });
   }
   const guarded = (promise) => (abortPromise ? Promise.race([promise, abortPromise]) : promise);
