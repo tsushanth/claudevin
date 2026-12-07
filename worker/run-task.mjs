@@ -221,7 +221,7 @@ export async function runTask(task, deps = {}) {
     if (continueBranch && (!CONTINUE_BRANCH_RE.test(continueBranch) || continueBranch.includes("..") || continueBranch === defaultBranch)) {
       return done({ outcome: "rejected", reject_reason: "continue_branch_not_allowed", notes: "only existing claude/ branches can be continued" });
     }
-    const branch = continueBranch || branchName(task, d.now());
+    let branch = continueBranch || branchName(task, d.now());
     if (!branch.startsWith("claude/") || branch === defaultBranch) throw new Error("refusing unsafe branch name");
     const cfgLimits = d.config.limits || {};
     const maxTurns = task.limits?.max_turns ?? cfgLimits.max_turns ?? 40;
@@ -241,6 +241,16 @@ export async function runTask(task, deps = {}) {
         await must(["clone", "--bare", "--quiet", d.remoteUrl(task.repo), cache]);
       }
       await must(["fetch", "--quiet", "--prune", "origin", `+refs/heads/*:refs/remotes/origin/*`], cache);
+      // A retry of the same task (for example after a failed PR creation) must not collide with the branch an
+      // earlier attempt already pushed: the harness never force-pushes, so pick a free name instead.
+      if (!continueBranch) {
+        const stem = branch;
+        for (let n = 2; n < 20; n++) {
+          const taken = await git(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], cache);
+          if (taken.code !== 0) break;
+          branch = `${stem}-r${n}`;
+        }
+      }
       const base = `refs/remotes/origin/${continueBranch || defaultBranch}`;
       var baseSha = (await must(["rev-parse", "--verify", `${base}^{commit}`], cache)).trim();
 
