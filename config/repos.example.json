@@ -1,12 +1,12 @@
 {
-  "owner_login": "tsushanth",
+  "owner_login": "your-github-login",
   "limits": { "max_concurrent": 1, "max_runs_per_day": 6, "max_turns": 40, "timeout_min": 20, "quota_pause_hours": 6 },
   "repos": {
-    "tsushanth/swe-agent-sandbox": {
+    "your-login/your-repo": {
       "enabled": true,
       "default_branch": "main",
       "label": "claude-agent",
-      "allowed_actors": ["tsushanth"],
+      "allowed_actors": ["your-github-login"],
       "setup_commands": [["npm", "ci"]],
       "test_commands": [["npm", "test"]],
       "allowed_bash": ["npm test", "npm run test", "npm run typecheck", "npm ci", "node", "git status", "git diff", "git log", "git add", "git commit"],

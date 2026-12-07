@@ -1,0 +1,439 @@
+// Router: polls GitHub (REST only) and turns trusted events into queue tasks.
+//
+// Security model: a task is created only from content authored by a login in
+// the repo's allowed_actors. Text from anyone else is never copied into a task
+// spec, and skipped entries carry logins and ids only, never bodies.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { isoWeekKey, shouldRunWeekly } from "./schedules.mjs";
+
+/** Marker the reviewer includes in every review body it posts. */
+export const REVIEW_MARKER = "<!-- claude-swe-agent:review -->";
+/** Any comment or review body starting a marker with this prefix came from the harness. */
+export const HARNESS_MARKER_PREFIX = "<!-- claude-swe-agent:";
+
+const MENTION_RE = /(?<![\w@])@claude(?![\w-])/i;
+const MAX_TRACKED = 500;
+const DAY_MS = 86400000;
+
+// Task priorities: higher number is claimed first by the queue.
+const PRIORITY = { comment: 7, issue: 5, review: 4, lesson: 2, wiki: 1 };
+
+/**
+ * True when the text contains the literal token @claude (case-insensitive,
+ * word boundary, so "@claude-bot" and "me@claude.com" do not count).
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasMention(text) {
+  return typeof text === "string" && MENTION_RE.test(text);
+}
+
+/**
+ * Case-insensitive membership test against an allowed_actors list.
+ * @param {string|undefined|null} login
+ * @param {string[]|undefined} allowed
+ * @returns {boolean}
+ */
+export function isAllowed(login, allowed) {
+  if (!login || !Array.isArray(allowed)) return false;
+  const l = String(login).toLowerCase();
+  return allowed.some((a) => String(a).toLowerCase() === l);
+}
+
+function slugify(text, fallback) {
+  const s = String(text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/g, "");
+  return s || fallback;
+}
+
+// ---------------------------------------------------------------- state file
+
+function defaultStateDir() {
+  return process.env.SWE_AGENT_STATE || path.join(os.homedir(), ".claude-swe-agent");
+}
+
+function emptyRepoState() {
+  return { since: null, comments_since: null, comments: [], issues: {}, wiki_week: null, merged: [], closed: [], lessons: [], reviews: {} };
+}
+
+/**
+ * Load router state from <stateDir>/router.json (empty state if missing or corrupt).
+ * @param {string} stateDir
+ * @returns {{repos: Object<string, object>}}
+ */
+export function loadState(stateDir) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, "router.json"), "utf8"));
+    if (raw && typeof raw === "object" && raw.repos && typeof raw.repos === "object") return raw;
+  } catch {
+    // missing or unreadable: start fresh
+  }
+  return { repos: {} };
+}
+
+/**
+ * Write router state atomically (temp file then rename).
+ * @param {string} stateDir
+ * @param {object} state
+ */
+export function saveState(stateDir, state) {
+  fs.mkdirSync(stateDir, { recursive: true });
+  const file = path.join(stateDir, "router.json");
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n");
+  fs.renameSync(tmp, file);
+}
+
+function remember(list, value) {
+  if (!list.includes(value)) list.push(value);
+  while (list.length > MAX_TRACKED) list.shift();
+}
+
+// -------------------------------------------------------------------- deps
+
+async function buildCtx(deps) {
+  const d = { ...deps };
+  if (!d.config) d.config = (await import("../lib/config.mjs")).loadConfig();
+  if (!d.github) d.github = await import("../lib/github.mjs");
+  if (!d.queue) d.queue = await import("../lib/queue.mjs");
+  if (!d.ledger) d.ledger = await import("../lib/ledger.mjs");
+  if (!d.quotaPaused) d.quotaPaused = (await import("../lib/guard.mjs")).quotaPaused;
+  if (!d.stateDir) d.stateDir = (await import("../lib/paths.mjs")).stateDir();
+  const nowFn = typeof d.now === "function" ? d.now : () => (d.now ? new Date(d.now) : new Date());
+  const ghDeps = d.gh ? { gh: d.gh } : {};
+  const api = (p) => d.github.ghJson(["api", "-X", "GET", p, "--paginate"], ghDeps);
+  return {
+    config: d.config,
+    github: d.github,
+    queue: d.queue,
+    ledger: d.ledger,
+    quotaPaused: d.quotaPaused,
+    stateDir: d.stateDir,
+    now: () => new Date(nowFn()),
+    ghDeps,
+    api,
+    maxRunsPerDay: d.config.limits?.max_runs_per_day ?? 6,
+  };
+}
+
+function enabledRepoConfig(config, name) {
+  const rc = config.repos?.[name];
+  if (!rc || rc.enabled === false) return null;
+  return rc;
+}
+
+// --------------------------------------------------------------- enqueueing
+
+async function capReached(ctx) {
+  const started = await ctx.ledger.runsToday();
+  const queued = await ctx.queue.list({ status: "queued" });
+  return started + queued.length >= ctx.maxRunsPerDay;
+}
+
+/**
+ * Enqueue one task honouring quota pause and the per-day cap.
+ * Returns {handled} true when the item is safe to mark as handled
+ * (enqueued or already known to the queue), false to retry next poll.
+ */
+async function tryEnqueue(ctx, result, partial, ref) {
+  const q = await ctx.quotaPaused();
+  if (q && q.paused) {
+    result.skipped.push({ reason: "quota_pause", until: q.until ?? null, ...ref });
+    return { handled: false };
+  }
+  if (await capReached(ctx)) {
+    result.skipped.push({ reason: "daily_cap", ...ref });
+    return { handled: false };
+  }
+  const task = await ctx.queue.enqueue(partial);
+  if (!task) {
+    result.skipped.push({ reason: "duplicate", dedupe_key: partial.dedupe_key, ...ref });
+    return { handled: true };
+  }
+  result.enqueued.push(task.id);
+  return { handled: true, task };
+}
+
+function agentBranch(ref, prefixes) {
+  return typeof ref === "string" && prefixes.some((p) => ref.startsWith(p));
+}
+
+// ---------------------------------------------------------------- per repo
+
+async function pollIssues(ctx, repo, rc, rs, result) {
+  const { github, ghDeps } = ctx;
+  const issues = await github.listIssues(repo, { label: rc.label, state: "open", since: rs.since || undefined }, ghDeps);
+  for (const issue of issues || []) {
+    if (issue.pull_request) continue;
+    const n = issue.number;
+    const ref = { repo, number: n };
+    const events = await ctx.api(`repos/${repo}/issues/${n}/events?per_page=100`);
+    const labeled = (Array.isArray(events) ? events : []).filter(
+      (e) => e.event === "labeled" && String(e.label?.name || "").toLowerCase() === String(rc.label || "").toLowerCase(),
+    );
+    const last = labeled[labeled.length - 1];
+    if (!last) {
+      result.skipped.push({ reason: "no_label_event", ...ref });
+      continue;
+    }
+    const prev = rs.issues[n];
+    if (prev && prev.label_event_id === last.id) continue; // already handled this labeling
+    const actor = last.actor?.login;
+    if (!isAllowed(actor, rc.allowed_actors)) {
+      result.skipped.push({ reason: "actor_not_allowed", actor: actor ?? null, ...ref });
+      continue;
+    }
+    const author = issue.user?.login;
+    if (!isAllowed(author, rc.allowed_actors)) {
+      result.skipped.push({ reason: "issue_author_not_allowed", actor: author ?? null, ...ref });
+      continue;
+    }
+    const out = await tryEnqueue(
+      ctx,
+      result,
+      {
+        kind: "issue",
+        repo,
+        priority: PRIORITY.issue,
+        dedupe_key: `issue:${repo}#${n}:${issue.updated_at}`,
+        source: { type: "issue", number: n, url: issue.html_url, actor },
+        spec: { title: issue.title, body: issue.body || "", branch_hint: slugify(issue.title, `issue-${n}`) },
+      },
+      ref,
+    );
+    if (out.handled) rs.issues[n] = { label_event_id: last.id, updated_at: issue.updated_at, task_id: out.task?.id ?? null };
+  }
+}
+
+async function pollComments(ctx, repo, rc, rs, result, prefixes, startedAt) {
+  const { github, ghDeps } = ctx;
+  const since = rs.comments_since || rs.since || new Date(startedAt.getTime() - DAY_MS).toISOString();
+  const comments = await ctx.api(`repos/${repo}/issues/comments?since=${encodeURIComponent(since)}&sort=updated&direction=asc&per_page=100`);
+  const list = Array.isArray(comments) ? comments : [];
+  const issueCache = new Map();
+  const getIssueCached = async (n) => {
+    if (!issueCache.has(n)) issueCache.set(n, await github.getIssue(repo, n, ghDeps));
+    return issueCache.get(n);
+  };
+  let allOk = true;
+
+  for (const c of list) {
+    const body = typeof c.body === "string" ? c.body : "";
+    if (!hasMention(body)) continue;
+    if (body.includes(HARNESS_MARKER_PREFIX)) continue; // our own comments never trigger work
+    if (rs.comments.includes(c.id)) continue;
+    const n = Number(String(c.issue_url || "").match(/\/issues\/(\d+)$/)?.[1]);
+    const ref = { repo, comment_id: c.id, number: Number.isFinite(n) ? n : null };
+    const login = c.user?.login;
+    if (!isAllowed(login, rc.allowed_actors)) {
+      result.skipped.push({ reason: "actor_not_allowed", actor: login ?? null, ...ref });
+      continue;
+    }
+    if (!Number.isFinite(n)) {
+      result.skipped.push({ reason: "bad_issue_url", ...ref });
+      continue;
+    }
+    const issue = await getIssueCached(n);
+    if (!issue || issue.state === "closed") {
+      result.skipped.push({ reason: "target_closed", ...ref });
+      continue;
+    }
+    const authorOk = isAllowed(issue.user?.login, rc.allowed_actors);
+    let spec;
+    let source;
+    if (issue.pull_request) {
+      const pr = await github.getPull(repo, n, ghDeps);
+      const head = pr?.head;
+      if (!pr || pr.state !== "open") {
+        result.skipped.push({ reason: "target_closed", ...ref });
+        continue;
+      }
+      if (!agentBranch(head?.ref, prefixes) || head?.repo?.full_name !== repo) {
+        result.skipped.push({ reason: "not_agent_pr", ...ref });
+        continue;
+      }
+      if (!isAllowed(pr.user?.login, rc.allowed_actors)) {
+        result.skipped.push({ reason: "issue_author_not_allowed", actor: pr.user?.login ?? null, ...ref });
+        continue;
+      }
+      spec = {
+        title: `Follow up on PR #${n}: ${pr.title}`,
+        body: `${body}\n\n---\nPull request #${n} description:\n${pr.body || ""}`,
+        branch_hint: head.ref,
+        continue_branch: head.ref,
+      };
+      source = { type: "pr", number: n, url: pr.html_url || issue.html_url, actor: login };
+    } else {
+      // Issue text is only used when its author is allowed too.
+      spec = authorOk
+        ? { title: issue.title, body: `${body}\n\n---\nIssue #${n} description:\n${issue.body || ""}`, branch_hint: slugify(issue.title, `issue-${n}`) }
+        : { title: `Request in comment on issue #${n}`, body, branch_hint: `issue-${n}` };
+      source = { type: "issue", number: n, url: issue.html_url, actor: login };
+    }
+    const out = await tryEnqueue(
+      ctx,
+      result,
+      { kind: "comment", repo, priority: PRIORITY.comment, dedupe_key: `comment:${repo}#${c.id}`, source, spec },
+      ref,
+    );
+    if (out.handled) remember(rs.comments, c.id);
+    else allOk = false;
+  }
+
+  // Advance the watermark to poll start (minus overlap). If an enqueue was
+  // deferred (cap or quota), keep the old watermark so it retries next poll.
+  if (allOk) rs.comments_since = new Date(startedAt.getTime() - 60000).toISOString();
+}
+
+async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
+  const { github, ghDeps, ledger } = ctx;
+  const sinceMs = Date.parse(rs.since || "") || startedAt.getTime() - 7 * DAY_MS;
+
+  // (c) review tasks for open agent PRs
+  if (rc.reviewer?.enabled) {
+    const open = await github.listPulls(repo, { state: "open" }, ghDeps);
+    for (const pr of open || []) {
+      if (!agentBranch(pr.head?.ref, prefixes)) continue;
+      const n = pr.number;
+      const sha = pr.head?.sha;
+      const ref = { repo, number: n };
+      if (pr.head?.repo?.full_name !== repo) {
+        result.skipped.push({ reason: "fork_pr", ...ref });
+        continue;
+      }
+      if (!isAllowed(pr.user?.login, rc.allowed_actors)) {
+        result.skipped.push({ reason: "actor_not_allowed", actor: pr.user?.login ?? null, ...ref });
+        continue;
+      }
+      if (rs.reviews[n] === sha) continue;
+      const reviews = await github.listReviews(repo, n, ghDeps);
+      const done = (reviews || []).some((r) => typeof r.body === "string" && r.body.includes(REVIEW_MARKER) && r.commit_id === sha);
+      if (done) {
+        rs.reviews[n] = sha;
+        continue;
+      }
+      const out = await tryEnqueue(
+        ctx,
+        result,
+        {
+          kind: "review",
+          repo,
+          priority: PRIORITY.review,
+          dedupe_key: `review:${repo}#${n}:${sha}`,
+          source: { type: "pr", number: n, url: pr.html_url, actor: pr.user.login },
+          spec: { title: `Review PR #${n}: ${pr.title}`, body: "", branch_hint: pr.head.ref, pr_number: n, head_sha: sha },
+        },
+        ref,
+      );
+      if (out.handled) rs.reviews[n] = sha;
+    }
+  }
+
+  // (d) lessons and (f) ledger bookkeeping for closed agent PRs
+  const closed = await github.listPulls(repo, { state: "closed" }, ghDeps);
+  for (const pr of closed || []) {
+    if (!agentBranch(pr.head?.ref, prefixes) || pr.head?.repo?.full_name !== repo) continue;
+    const n = pr.number;
+    const ref = { repo, number: n };
+    const endMs = Date.parse(pr.merged_at || pr.closed_at || "") || 0;
+    if (endMs < sinceMs) continue;
+    if (pr.merged_at) {
+      if (!rs.merged.includes(n)) {
+        await ledger.appendEvent({ type: "pr_merged", repo, pr_number: n, pr_url: pr.html_url, branch: pr.head.ref });
+        remember(rs.merged, n);
+      }
+      if (rs.lessons?.includes(n)) continue;
+      if (!isAllowed(pr.user?.login, rc.allowed_actors)) {
+        result.skipped.push({ reason: "actor_not_allowed", actor: pr.user?.login ?? null, ...ref });
+        continue;
+      }
+      const out = await tryEnqueue(
+        ctx,
+        result,
+        {
+          kind: "lesson",
+          repo,
+          priority: PRIORITY.lesson,
+          dedupe_key: `lesson:${repo}#${n}`,
+          source: { type: "pr", number: n, url: pr.html_url, actor: pr.user.login },
+          spec: { title: `Lessons from merged PR #${n}: ${pr.title}`, body: "", branch_hint: pr.head.ref, pr_number: n },
+        },
+        ref,
+      );
+      if (out.handled) {
+        rs.lessons = rs.lessons || [];
+        remember(rs.lessons, n);
+      }
+    } else if (!rs.closed.includes(n)) {
+      await ledger.appendEvent({ type: "pr_closed", repo, pr_number: n, pr_url: pr.html_url, branch: pr.head.ref });
+      remember(rs.closed, n);
+    }
+  }
+}
+
+async function pollWiki(ctx, repo, rc, rs, result, now) {
+  if (!rc.wiki?.enabled || (rc.wiki.cron || "weekly") !== "weekly") return;
+  if (!shouldRunWeekly(rs, now)) return;
+  const week = isoWeekKey(now);
+  const out = await tryEnqueue(
+    ctx,
+    result,
+    {
+      kind: "wiki",
+      repo,
+      priority: PRIORITY.wiki,
+      dedupe_key: `wiki:${repo}:${week}`,
+      source: { type: "schedule", number: null, url: null, actor: "schedule" },
+      spec: { title: `Weekly wiki refresh ${week}`, body: "", branch_hint: null },
+    },
+    { repo, week },
+  );
+  if (out.handled) rs.wiki_week = week;
+}
+
+/**
+ * Poll every enabled repo once and enqueue tasks for trusted events.
+ *
+ * deps (all optional, defaulting to the real lib modules): config, gh, github,
+ * queue, ledger, quotaPaused, stateDir, now (Date|number|function).
+ * @param {object} [deps]
+ * @returns {Promise<{enqueued: string[], skipped: object[]}>}
+ */
+export async function pollOnce(deps = {}) {
+  const ctx = await buildCtx(deps);
+  const result = { enqueued: [], skipped: [] };
+  const state = loadState(ctx.stateDir);
+  const startedAt = ctx.now();
+
+  for (const repo of Object.keys(ctx.config.repos || {})) {
+    const rc = enabledRepoConfig(ctx.config, repo);
+    if (!rc) continue;
+    const rs = Object.assign(emptyRepoState(), state.repos[repo] || {});
+    state.repos[repo] = rs;
+    const prefixes = rc.reviewer?.branch_prefixes?.length ? rc.reviewer.branch_prefixes : ["claude/"];
+    const before = result.skipped.length;
+    try {
+      await pollIssues(ctx, repo, rc, rs, result);
+      await pollComments(ctx, repo, rc, rs, result, prefixes, startedAt);
+      await pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt);
+      await pollWiki(ctx, repo, rc, rs, result, startedAt);
+      // Advance the watermark only when nothing was deferred by cap or quota.
+      const deferred = result.skipped.slice(before).some((s) => s.reason === "daily_cap" || s.reason === "quota_pause");
+      if (!deferred) rs.since = new Date(startedAt.getTime() - 60000).toISOString();
+    } catch (err) {
+      result.skipped.push({ reason: "error", repo, error: String(err?.message || err).slice(0, 200) });
+    }
+    saveState(ctx.stateDir, state);
+  }
+  saveState(ctx.stateDir, state);
+  return result;
+}
+
+export { defaultStateDir };

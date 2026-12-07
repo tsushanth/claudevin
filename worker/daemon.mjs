@@ -1,0 +1,191 @@
+// Worker daemon: claims queued tasks and dispatches them by kind.
+//   node worker/daemon.mjs          loop forever, one pass every 30 seconds
+//   node worker/daemon.mjs --once   one pass, then exit
+import { pathToFileURL } from "node:url";
+import * as queueLib from "../lib/queue.mjs";
+import * as guardLib from "../lib/guard.mjs";
+import * as ledgerLib from "../lib/ledger.mjs";
+import { loadConfig } from "../lib/config.mjs";
+import { runTask as realRunTask } from "./run-task.mjs";
+import { runClaude as realRunClaude } from "./claude-runner.mjs";
+import { run as realRun } from "../lib/exec.mjs";
+import * as githubLib from "../lib/github.mjs";
+
+export const TASK_KINDS = ["issue", "comment", "scheduled", "child", "review", "lesson", "wiki"];
+const IMPLEMENT_KINDS = ["issue", "comment", "scheduled", "child"];
+const LOOP_MS = 30_000;
+
+async function optionalImport(file) {
+  try {
+    return await import(file);
+  } catch {
+    return null;
+  }
+}
+
+async function fillDeps(deps = {}) {
+  const d = { ...deps };
+  d.queue ??= queueLib;
+  d.guard ??= guardLib;
+  d.ledger ??= ledgerLib;
+  d.github ??= githubLib;
+  d.run ??= realRun;
+  d.runTask ??= realRunTask;
+  d.runClaude ??= (opts, cd) => realRunClaude(opts, { ...cd, run: d.run, claudeBin: d.claudeBin });
+  d.config ??= loadConfig();
+  d.log ??= (msg) => process.stderr.write(`[worker] ${msg}\n`);
+  d.knowledge ??= {};
+  if (!d.knowledge.captureLesson) Object.assign(d.knowledge, (await optionalImport("../knowledge/lessons.mjs")) || {});
+  if (!d.knowledge.generateWiki) Object.assign(d.knowledge, (await optionalImport("../knowledge/wiki.mjs")) || {});
+  if (!d.knowledge.getContext) Object.assign(d.knowledge, (await optionalImport("../knowledge/store.mjs")) || {});
+  d.reviewer ??= (await optionalImport("../knowledge/reviewer.mjs")) || {};
+  return d;
+}
+
+/**
+ * Run one task by kind and return its result.
+ * @param {object} task
+ * @param {object} d filled dependencies
+ * @returns {Promise<{status:"done"|"failed"|"skipped", result:object}>}
+ */
+export async function dispatch(task, d) {
+  const empty = { outcome: "failed", pr_url: null, branch: null, cost_usd: 0, turns: 0, duration_ms: 0, notes: "", reject_reason: null };
+  if (!TASK_KINDS.includes(task.kind)) {
+    return { status: "skipped", result: { ...empty, outcome: "rejected", reject_reason: "unknown_kind", notes: `unknown task kind: ${String(task.kind).slice(0, 40)}` } };
+  }
+  // An issue with a "Subtasks" checklist is split into child tasks instead of run as one.
+  if (task.kind === "issue" && !d.noFanout) {
+    try {
+      const fan = d.fanout || (await optionalImport("../fanout/fanout.mjs"));
+      if (fan?.planFanout && fan.planFanout(task).length > 0) {
+        const result = await fan.fanOut(task, { queue: d.queue, ledger: d.ledger, github: d.github, gh: d.gh });
+        return { status: "done", result: { ...empty, outcome: "fanned_out", ...result } };
+      }
+    } catch (err) {
+      return { status: "failed", result: { ...empty, notes: `fan-out failed: ${String(err?.message || err).slice(0, 200)}` } };
+    }
+  }
+  let handler;
+  if (IMPLEMENT_KINDS.includes(task.kind)) handler = d.runTask;
+  else if (task.kind === "review") handler = d.reviewer.reviewPr;
+  else if (task.kind === "lesson") handler = d.knowledge.captureLesson;
+  else handler = d.knowledge.generateWiki;
+  if (typeof handler !== "function") {
+    return { status: "failed", result: { ...empty, notes: `no handler available for kind ${task.kind}` } };
+  }
+  const started = Date.now();
+  try {
+    const result = await handler(task, d);
+    const r = { ...empty, ...result };
+    if (!r.duration_ms) r.duration_ms = Date.now() - started;
+    return { status: r.outcome === "failed" ? "failed" : "done", result: r };
+  } catch (err) {
+    return { status: "failed", result: { ...empty, duration_ms: Date.now() - started, notes: String(err?.message || err).slice(0, 300) } };
+  }
+}
+
+/**
+ * One pass: respect the quota pause, the daily cap and the concurrency cap, then
+ * claim and run tasks (in parallel up to the free slots).
+ * @param {object} [deps]
+ * @returns {Promise<{ran:number, reason?:string}>}
+ */
+export async function runOnce(deps = {}) {
+  const d = await fillDeps(deps);
+  const limits = d.config.limits || {};
+  const maxConcurrent = limits.max_concurrent ?? 1;
+  const maxPerDay = limits.max_runs_per_day ?? 6;
+  const staleMs = ((limits.timeout_min ?? 20) + 10) * 60_000;
+
+  d.queue.requeueStale(staleMs);
+
+  const pause = d.guard.quotaPaused();
+  if (pause.paused) return { ran: 0, reason: `quota_paused_until_${pause.until}` };
+
+  const running = d.queue.list({ status: "running" }).length;
+  const today = d.ledger.runsToday();
+  const slots = Math.min(maxConcurrent - running, maxPerDay - today);
+  if (slots <= 0) return { ran: 0, reason: running >= maxConcurrent ? "max_concurrent" : "max_runs_per_day" };
+
+  const claimed = [];
+  for (let i = 0; i < slots; i++) {
+    const task = d.queue.claimNext({ kinds: TASK_KINDS });
+    if (!task) break;
+    claimed.push(task);
+  }
+
+  await Promise.all(
+    claimed.map(async (task) => {
+      const { status, result } = await dispatch(task, d);
+      if (result.requeued) return; // run-task already put it back in the queue
+      try {
+        d.queue.finish(task.id, status, result);
+      } catch (err) {
+        d.log(`could not finish ${task.id}: ${err.message}`);
+        return;
+      }
+      if (task.parent_id) await notifyParent(task, d);
+    }),
+  );
+  return { ran: claimed.length };
+}
+
+// When a child finishes, let the fan-out module post its summary if all children are done.
+async function notifyParent(task, d) {
+  try {
+    const fan = d.fanout || (await optionalImport("../fanout/fanout.mjs"));
+    if (!fan?.postSummary) return;
+    const parent = d.queue.get(task.parent_id);
+    if (parent) await fan.postSummary(parent, { gh: d.gh, github: d.github, queue: d.queue });
+  } catch (err) {
+    d.log(`fan-out summary failed: ${String(err?.message || err).slice(0, 150)}`);
+  }
+}
+
+/**
+ * Entry point. `--once` runs a single pass; otherwise loops every 30 seconds
+ * until SIGTERM or SIGINT, finishing the current pass first.
+ * @param {string[]} [argv]
+ * @param {object} [deps]
+ * @returns {Promise<void>}
+ */
+export async function main(argv = process.argv.slice(2), deps = {}) {
+  const once = argv.includes("--once");
+  let stop = false;
+  let wake = null;
+  const onSignal = () => {
+    stop = true;
+    if (wake) wake();
+  };
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+  try {
+    do {
+      try {
+        const r = await runOnce(deps);
+        if (once) process.stdout.write(`${JSON.stringify(r)}\n`);
+      } catch (err) {
+        process.stderr.write(`[worker] pass failed: ${String(err?.message || err).slice(0, 300)}\n`);
+      }
+      if (once || stop) break;
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, deps.loopMs ?? LOOP_MS);
+        wake = () => {
+          clearTimeout(t);
+          resolve();
+        };
+      });
+      wake = null;
+    } while (!stop);
+  } finally {
+    process.off("SIGTERM", onSignal);
+    process.off("SIGINT", onSignal);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    process.stderr.write(`${err?.stack || err}\n`);
+    process.exit(1);
+  });
+}

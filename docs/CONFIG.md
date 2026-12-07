@@ -1,0 +1,83 @@
+# Configuration
+
+Config lives in `config/repos.json` (gitignored). Start from the example:
+
+```
+cp config/repos.example.json config/repos.json
+node bin/agentctl.mjs config-check
+```
+
+Environment variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `SWE_AGENT_CONFIG` | Path to a config file, overrides `config/repos.json`. |
+| `SWE_AGENT_STATE` | State directory, default `~/.claude-swe-agent`. |
+| `CLAUDE_BIN` | Path or name of the Claude Code binary, default `claude`. |
+
+Loading fails with a message naming the bad field if the file is missing, not valid JSON, or has a wrong type.
+
+## Top level
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `owner_login` | required | Your GitHub login. Used as the default `allowed_actors`. |
+| `limits` | see below | Global caps. |
+| `repos` | `{}` | Map of `"owner/name"` to repo settings. |
+
+### limits
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `max_concurrent` | 1 | Tasks running at once across all repos. |
+| `max_runs_per_day` | 6 | Runs started per local day. Also checked when the router enqueues. |
+| `max_turns` | 40 | Claude turn cap per run. |
+| `timeout_min` | 20 | Wall clock limit per run, in minutes. |
+| `quota_pause_hours` | 6 | How long to stop starting runs after a usage or rate limit message. |
+
+## repos["owner/name"]
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | true | Set false to keep the entry but ignore the repo. |
+| `default_branch` | `main` | Base branch for worktrees and PRs. |
+| `label` | `claude-agent` | Issue label that triggers a task. |
+| `allowed_actors` | `[owner_login]` | Logins whose issues, labels and comments are acted on. Must not be empty. See [SECURITY.md](SECURITY.md). |
+| `setup_commands` | `[]` | Commands run in the worktree before Claude, each as an argv array (no shell), for example `[["npm", "ci"]]`. |
+| `test_commands` | `[]` | Commands run after Claude. Output tail goes in the PR body. A failing test still opens a draft PR, marked "tests failing". |
+| `allowed_bash` | `[]` | Bash command prefixes the model may run. Keep it narrow. |
+| `deny_paths` | built-in defaults plus yours | Globs (`**`, `*`, trailing `/` for a directory). A change touching one is rejected. Defaults: `.github/`, `**/.env*`, `**/*.pem`, `**/*.key`, `**/id_rsa*`. |
+| `max_diff_lines` | 150 | Added plus removed lines allowed. Larger diffs are rejected. |
+| `wiki.enabled` | false | Generate a weekly read-only wiki summary kept outside the repo. |
+| `wiki.cron` | `weekly` | Schedule keyword; currently once per ISO week. |
+| `reviewer.enabled` | true | Post one comment-only review on the agent's own PRs. |
+| `reviewer.branch_prefixes` | `["claude/"]` | Branch prefixes that count as agent PRs for review and lessons. |
+
+## Fan-out
+
+An issue body with a heading named `Subtasks` followed by a checklist is split into child tasks, up to 6 items. Checked items are ignored. The `claude-fanout` label does the same for a checklist that has no heading.
+
+```
+## Subtasks
+- [ ] Add the parser
+- [ ] Add tests for the parser
+- [x] Already done, ignored
+```
+
+Each child becomes its own draft PR. When all children finish, one summary comment is posted on the parent issue. Concurrency is still bounded by `max_concurrent` and one task per repo.
+
+## Commands
+
+```
+agentctl poll                      one pass over GitHub
+agentctl work [--once]             run the worker
+agentctl queue [--status s]        list tasks
+agentctl enqueue <repo> <title> [--body text]
+agentctl report [--out file]       static HTML report
+agentctl pause <hours> | resume    manual quota pause
+agentctl config-check              validate config, gh login, claude binary
+agentctl install | uninstall | print-launchd
+agentctl status                    queue counts, runs today, pause, last events
+```
+
+Exit codes: 0 ok, 1 error, 2 usage.

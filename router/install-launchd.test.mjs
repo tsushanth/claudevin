@@ -1,0 +1,73 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { renderPlist, renderAll, xmlEscape, buildPath, ROUTER_LABEL, WORKER_LABEL } from "./install-launchd.mjs";
+
+const P = { repoDir: "/path/to/claude-swe-agent", nodePath: "/opt/node/bin/node", stateDir: "/path/to/state" };
+
+test("xmlEscape", () => {
+  assert.equal(xmlEscape(`a&b<c>"d"'e'`), "a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;");
+});
+
+test("buildPath includes node dir and homebrew paths", () => {
+  const p = buildPath("/opt/node/bin/node").split(":");
+  assert.equal(p[0], "/opt/node/bin");
+  assert.ok(p.includes("/opt/homebrew/bin"));
+  assert.ok(p.includes("/usr/local/bin"));
+});
+
+test("router plist: interval job running agentctl poll", () => {
+  const { router } = renderAll(P);
+  assert.equal(router.label, ROUTER_LABEL);
+  const x = router.plist;
+  assert.match(x, /<key>Label<\/key>\s*<string>com\.claude-swe-agent\.router<\/string>/);
+  assert.match(x, /<string>\/opt\/node\/bin\/node<\/string>\s*<string>\/path\/to\/claude-swe-agent\/bin\/agentctl\.mjs<\/string>\s*<string>poll<\/string>/);
+  assert.match(x, /<key>StartInterval<\/key>\s*<integer>300<\/integer>/);
+  assert.doesNotMatch(x, /KeepAlive/);
+  assert.match(x, /<key>PATH<\/key>\s*<string>\/opt\/node\/bin:/);
+  assert.match(x, /\/opt\/homebrew\/bin/);
+  assert.match(x, /<key>SWE_AGENT_STATE<\/key>\s*<string>\/path\/to\/state<\/string>/);
+  assert.match(x, /<key>WorkingDirectory<\/key>\s*<string>\/path\/to\/claude-swe-agent<\/string>/);
+});
+
+test("worker plist: RunAtLoad, KeepAlive, ThrottleInterval 30, daemon", () => {
+  const { worker } = renderAll(P);
+  assert.equal(worker.label, WORKER_LABEL);
+  const x = worker.plist;
+  assert.match(x, /worker\/daemon\.mjs<\/string>/);
+  assert.match(x, /<key>RunAtLoad<\/key>\s*<true\/>/);
+  assert.match(x, /<key>KeepAlive<\/key>\s*<true\/>/);
+  assert.match(x, /<key>ThrottleInterval<\/key>\s*<integer>30<\/integer>/);
+  assert.doesNotMatch(x, /StartInterval/);
+});
+
+test("plists escape XML in paths", () => {
+  const x = renderPlist("com.example.x", ["/bin/echo", "a&b <c>"], { workingDir: "/tmp/a&b", logDir: "/tmp/l", envVars: { PATH: "/usr/bin" } });
+  assert.match(x, /a&amp;b &lt;c&gt;/);
+  assert.match(x, /\/tmp\/a&amp;b/);
+  assert.doesNotMatch(x, /a&b/);
+});
+
+test("plists are well formed enough: balanced dict/array and ASCII only", () => {
+  const { router, worker } = renderAll(P);
+  for (const { plist } of [router, worker]) {
+    assert.equal((plist.match(/<dict>/g) || []).length, (plist.match(/<\/dict>/g) || []).length);
+    assert.equal((plist.match(/<array>/g) || []).length, (plist.match(/<\/array>/g) || []).length);
+    assert.match(plist, /^<\?xml/);
+    assert.match(plist, /<\/plist>\n$/);
+    assert.equal(/[^\x00-\x7f]/.test(plist), false);
+  }
+});
+
+test("secrets are never embedded", () => {
+  assert.throws(() => renderPlist("l", ["/bin/x"], { workingDir: "/w", logDir: "/l", envVars: { GH_TOKEN: "x" } }), /no secrets/);
+  assert.throws(() => renderPlist("l", ["/bin/x"], { workingDir: "/w", logDir: "/l", envVars: { ["ANTHROPIC" + "_API_KEY"]: "x" } }), /no secrets/);
+  const { router, worker } = renderAll(P);
+  for (const { plist } of [router, worker]) assert.doesNotMatch(plist, /TOKEN|API_KEY|SECRET|PASSWORD/i);
+});
+
+test("renderPlist defaults PATH from the program and validates input", () => {
+  const x = renderPlist("l", ["/x/node", "a"], { workingDir: "/w", logDir: "/l" });
+  assert.match(x, /<key>PATH<\/key>\s*<string>\/x:/);
+  assert.throws(() => renderPlist("", ["a"], { workingDir: "/w", logDir: "/l" }));
+  assert.throws(() => renderPlist("l", ["a"], {}));
+});

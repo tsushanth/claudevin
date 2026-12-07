@@ -1,0 +1,231 @@
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { tempDir } from "../test/helpers.mjs";
+import { main, parseArgs, USAGE } from "./agentctl.mjs";
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "agentctl.mjs");
+const REPO = "your-org/your-repo";
+
+let dir;
+let stateDir;
+let cfgFile;
+
+before(() => {
+  dir = tempDir("agentctl-test-");
+  stateDir = path.join(dir, "state");
+  cfgFile = path.join(dir, "repos.json");
+  fs.writeFileSync(
+    cfgFile,
+    JSON.stringify({
+      owner_login: "your-login",
+      limits: { max_runs_per_day: 4 },
+      repos: {
+        [REPO]: { enabled: true, allowed_actors: ["your-login"], test_commands: [["npm", "test"]] },
+        "your-org/disabled-repo": { enabled: false },
+      },
+    }),
+  );
+});
+
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+function run(args, extraEnv = {}) {
+  const env = { ...process.env, SWE_AGENT_STATE: stateDir, SWE_AGENT_CONFIG: cfgFile, NO_COLOR: "1", ...extraEnv };
+  const r = spawnSync(process.execPath, [BIN, ...args], { env, encoding: "utf8" });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+function capture(overrides = {}) {
+  const out = [];
+  const err = [];
+  return { out, err, io: { out: (s) => out.push(s), err: (s) => err.push(s), color: false, ...overrides } };
+}
+
+test("parseArgs handles flags, = form and unknown flags", () => {
+  const r = parseArgs(["a", "--body=hi there", "b", "--once"], { body: "string", once: "bool" });
+  assert.deepEqual(r.positional, ["a", "b"]);
+  assert.deepEqual(r.flags, { body: "hi there", once: true });
+  assert.throws(() => parseArgs(["--nope"], {}), /unknown option/);
+  assert.throws(() => parseArgs(["--body"], { body: "string" }), /needs a value/);
+});
+
+test("no command prints usage and exits 2; help exits 0", () => {
+  const a = run([]);
+  assert.equal(a.code, 2);
+  assert.match(a.err, /usage: agentctl/);
+  const b = run(["help"]);
+  assert.equal(b.code, 0);
+  assert.match(b.out, /config-check/);
+});
+
+test("unknown command exits 2", () => {
+  const r = run(["frobnicate"]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /unknown command: frobnicate/);
+});
+
+test("status on an empty state dir", () => {
+  const r = run(["status"]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /queue: queued=0 running=0 done=0 failed=0 skipped=0/);
+  assert.match(r.out, /runs today: 0 of 4/);
+  assert.match(r.out, /quota pause: none/);
+  assert.match(r.out, /last events:/);
+});
+
+test("enqueue creates a manual task and queue lists it", () => {
+  const e = run(["enqueue", REPO, "Fix the thing", "--body", "details here"]);
+  assert.equal(e.code, 0, e.err);
+  assert.match(e.out, /enqueued t_\S+ for your-org\/your-repo/);
+  const q = run(["queue"]);
+  assert.equal(q.code, 0, q.err);
+  assert.match(q.out, /queued .*your-org\/your-repo\s+Fix the thing/);
+  const none = run(["queue", "--status", "done"]);
+  assert.match(none.out, /no tasks with status done/);
+  const s = run(["status"]);
+  assert.match(s.out, /queued=1/);
+  assert.match(s.out, /task_enqueued/);
+  const file = fs.readdirSync(path.join(stateDir, "queue"))[0];
+  const task = JSON.parse(fs.readFileSync(path.join(stateDir, "queue", file), "utf8"));
+  assert.equal(task.source.type, "manual");
+  assert.equal(task.spec.body, "details here");
+});
+
+test("enqueue refuses repos that are not enabled", () => {
+  const off = run(["enqueue", "your-org/disabled-repo", "x"]);
+  assert.equal(off.code, 1);
+  assert.match(off.err, /not enabled/);
+  const unknown = run(["enqueue", "your-org/unknown", "x"]);
+  assert.equal(unknown.code, 1);
+});
+
+test("enqueue usage errors exit 2", () => {
+  assert.equal(run(["enqueue"]).code, 2);
+  assert.equal(run(["enqueue", REPO]).code, 2);
+  assert.equal(run(["enqueue", "not-a-repo", "title"]).code, 2);
+});
+
+test("pause and resume change the quota state", () => {
+  const p = run(["pause", "2"]);
+  assert.equal(p.code, 0, p.err);
+  assert.match(p.out, /paused until \d{4}-/);
+  assert.match(run(["status"]).out, /quota pause: until /);
+  assert.equal(run(["resume"]).code, 0);
+  assert.match(run(["status"]).out, /quota pause: none/);
+  assert.equal(run(["pause"]).code, 2);
+  assert.equal(run(["pause", "abc"]).code, 2);
+  assert.equal(run(["pause", "-1"]).code, 2);
+});
+
+test("report writes a self-contained html file", () => {
+  const out = path.join(dir, "out", "r.html");
+  const r = run(["report", "--out", out]);
+  assert.equal(r.code, 0, r.err);
+  assert.ok(fs.existsSync(out));
+  assert.match(fs.readFileSync(out, "utf8"), /Judge this by merge rate, not by PRs opened\./);
+});
+
+test("config-check prints green summary when everything is present", async () => {
+  const prev = process.env.SWE_AGENT_CONFIG;
+  process.env.SWE_AGENT_CONFIG = cfgFile;
+  try {
+    const c = capture({ exec: () => ({ code: 0, stdout: "", stderr: "" }), which: (b) => `/usr/local/bin/${b}` });
+    const code = await main(["config-check"], c.io);
+    const text = c.out.join("\n");
+    assert.equal(code, 0, text);
+    assert.match(text, /\[ OK \] config loaded \(2 repo/);
+    assert.match(text, /\[ OK \] your-org\/your-repo/);
+    assert.match(text, /\[ off \] your-org\/disabled-repo/);
+    assert.match(text, /gh is signed in/);
+    assert.match(text, /all good/);
+  } finally {
+    if (prev === undefined) delete process.env.SWE_AGENT_CONFIG;
+    else process.env.SWE_AGENT_CONFIG = prev;
+  }
+});
+
+test("config-check goes red when gh or claude is missing", async () => {
+  const prev = process.env.SWE_AGENT_CONFIG;
+  process.env.SWE_AGENT_CONFIG = cfgFile;
+  try {
+    const c = capture({ exec: () => ({ code: 1, stdout: "", stderr: "" }), which: () => null });
+    const code = await main(["config-check"], c.io);
+    const text = c.out.join("\n");
+    assert.equal(code, 1);
+    assert.match(text, /\[FAIL\] gh is not signed in/);
+    assert.match(text, /\[FAIL\] claude not found/);
+    assert.match(text, /2 problem/);
+  } finally {
+    if (prev === undefined) delete process.env.SWE_AGENT_CONFIG;
+    else process.env.SWE_AGENT_CONFIG = prev;
+  }
+});
+
+test("config-check reports a broken config file as red", async () => {
+  const bad = path.join(dir, "bad.json");
+  fs.writeFileSync(bad, "{not json");
+  const prev = process.env.SWE_AGENT_CONFIG;
+  process.env.SWE_AGENT_CONFIG = bad;
+  try {
+    const c = capture({ exec: () => ({ code: 0 }), which: () => "/bin/claude" });
+    const code = await main(["config-check"], c.io);
+    assert.equal(code, 1);
+    assert.match(c.out.join("\n"), /\[FAIL\] config:/);
+  } finally {
+    if (prev === undefined) delete process.env.SWE_AGENT_CONFIG;
+    else process.env.SWE_AGENT_CONFIG = prev;
+  }
+});
+
+test("a missing module gives a clear error and exit 1, not a crash", async () => {
+  const c = capture({
+    load: async (rel) => {
+      const e = new Error(`Cannot find module '${rel}'`);
+      e.code = "ERR_MODULE_NOT_FOUND";
+      throw e;
+    },
+  });
+  const code = await main(["poll"], c.io);
+  assert.equal(code, 1);
+  assert.match(c.err.join("\n"), /module router\/poll\.mjs is not available/);
+});
+
+test("poll and work --once dispatch to their modules", async () => {
+  const calls = [];
+  const c = capture({
+    load: async (rel) => {
+      calls.push(rel);
+      if (rel === "router/poll.mjs") return { pollOnce: async () => ({ enqueued: ["a", "b"], skipped: [{ reason: "actor_not_allowed" }] }) };
+      if (rel === "worker/daemon.mjs") return { runOnce: async () => ({ ran: 3 }), main: async () => {} };
+      throw new Error("unexpected " + rel);
+    },
+  });
+  assert.equal(await main(["poll"], c.io), 0);
+  assert.equal(await main(["work", "--once"], c.io), 0);
+  const text = c.out.join("\n");
+  assert.match(text, /enqueued 2, skipped 1/);
+  assert.match(text, /actor_not_allowed/);
+  assert.match(text, /ran 3 task/);
+  assert.deepEqual(calls, ["router/poll.mjs", "worker/daemon.mjs"]);
+});
+
+test("install, uninstall and print-launchd pass the right flag", async () => {
+  const seen = [];
+  const root = path.join(dir, "fakeroot");
+  fs.mkdirSync(path.join(root, "router"), { recursive: true });
+  fs.writeFileSync(path.join(root, "router", "install-launchd.mjs"), "");
+  const c = capture({ root, spawn: (file, args) => (seen.push(args[0]), 0) });
+  for (const cmd of ["install", "uninstall", "print-launchd"]) assert.equal(await main([cmd], c.io), 0);
+  assert.deepEqual(seen, ["--install", "--uninstall", "--print"]);
+  const c2 = capture({ root: path.join(dir, "nowhere"), spawn: () => 0 });
+  assert.equal(await main(["install"], c2.io), 1);
+  assert.match(c2.err.join("\n"), /not available/);
+});
+
+test("usage text is ASCII", () => {
+  assert.ok(/^[\x20-\x7e\n]*$/.test(USAGE));
+});

@@ -1,0 +1,188 @@
+import test, { beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { useTempState } from "../test/helpers.mjs";
+import { loadConfig } from "../lib/config.mjs";
+import * as queue from "../lib/queue.mjs";
+import { setQuotaPause } from "../lib/guard.mjs";
+import { runOnce, dispatch, main } from "./daemon.mjs";
+
+let state;
+beforeEach(() => {
+  state = useTempState();
+});
+afterEach(() => state.cleanup());
+
+const cfg = (limits = {}) =>
+  loadConfig({ owner_login: "owner", limits: { max_concurrent: 5, max_runs_per_day: 50, ...limits }, repos: { "acme/widgets": {} } });
+
+const okResult = (outcome) => ({ outcome, pr_url: null, branch: null, cost_usd: 0, turns: 0, duration_ms: 1, notes: "", reject_reason: null });
+
+function handlers() {
+  const seen = [];
+  const mk = (name, outcome) => async (task) => {
+    seen.push([name, task.kind]);
+    return okResult(outcome);
+  };
+  return {
+    seen,
+    runTask: mk("runTask", "pr_opened"),
+    reviewer: { reviewPr: mk("reviewPr", "reviewed") },
+    knowledge: { captureLesson: mk("captureLesson", "lesson_added"), generateWiki: mk("generateWiki", "wiki_updated"), getContext: () => "" },
+    fanout: null,
+  };
+}
+
+const add = (kind, extra = {}) => queue.enqueue({ kind, repo: "acme/widgets", spec: { title: kind, body: "" }, ...extra });
+
+test("dispatches each kind to its handler", async () => {
+  const h = handlers();
+  const kinds = ["issue", "comment", "scheduled", "child", "review", "lesson", "wiki"];
+  for (const k of kinds) add(k);
+  const r = await runOnce({ ...h, config: cfg({ max_concurrent: 10 }) });
+  assert.equal(r.ran, 7);
+  const byKind = Object.fromEntries(h.seen.map(([n, k]) => [k, n]));
+  assert.deepEqual(byKind, {
+    issue: "runTask",
+    comment: "runTask",
+    scheduled: "runTask",
+    child: "runTask",
+    review: "reviewPr",
+    lesson: "captureLesson",
+    wiki: "generateWiki",
+  });
+  assert.equal(queue.list({ status: "done" }).length, 7);
+});
+
+test("unknown kinds are marked skipped", async () => {
+  const id = "t_20261207T000000_zzzz";
+  const { queue: qdir } = (await import("../lib/paths.mjs")).ensureDirs();
+  fs.writeFileSync(
+    path.join(qdir, `${id}.json`),
+    JSON.stringify({ id, kind: "mystery", repo: "acme/widgets", status: "running", created_at: new Date().toISOString(), started_at: new Date().toISOString(), priority: 5, attempt: 0, spec: {}, limits: {}, result: null }),
+  );
+  const out = await dispatch(queue.get(id), { ...handlers() });
+  assert.equal(out.status, "skipped");
+  assert.equal(out.result.reject_reason, "unknown_kind");
+});
+
+test("respects max_concurrent", async () => {
+  const h = handlers();
+  add("issue");
+  add("issue", { dedupe_key: "b" });
+  const config = cfg({ max_concurrent: 1 });
+  assert.equal((await runOnce({ ...h, config })).ran, 1);
+  assert.equal((await runOnce({ ...h, config })).ran, 1);
+  assert.equal((await runOnce({ ...h, config })).ran, 0);
+  // a task already running holds the slot
+  add("issue", { dedupe_key: "c" });
+  add("issue", { dedupe_key: "d" });
+  queue.claimNext();
+  const r = await runOnce({ ...h, config });
+  assert.deepEqual(r, { ran: 0, reason: "max_concurrent" });
+});
+
+test("respects max_runs_per_day using the ledger", async () => {
+  const h = handlers();
+  for (const k of ["a", "b", "c"]) add("issue", { dedupe_key: k });
+  const config = cfg({ max_runs_per_day: 2, max_concurrent: 5 });
+  assert.equal((await runOnce({ ...h, config })).ran, 2);
+  const r = await runOnce({ ...h, config });
+  assert.equal(r.ran, 0);
+  assert.equal(r.reason, "max_runs_per_day");
+  assert.equal(queue.list({ status: "queued" }).length, 1);
+});
+
+test("does nothing while the quota is paused", async () => {
+  const h = handlers();
+  add("issue");
+  setQuotaPause(1);
+  const r = await runOnce({ ...h, config: cfg() });
+  assert.equal(r.ran, 0);
+  assert.match(r.reason, /^quota_paused/);
+  assert.equal(queue.list({ status: "queued" }).length, 1);
+  assert.equal(h.seen.length, 0);
+});
+
+test("stale running tasks are failed first", async () => {
+  const h = handlers();
+  const t = add("issue");
+  queue.claimNext();
+  queue.update(t.id, { started_at: new Date(Date.now() - 3 * 3600 * 1000).toISOString() });
+  await runOnce({ ...h, config: cfg({ timeout_min: 20 }) });
+  const after = queue.get(t.id);
+  assert.equal(after.status, "failed");
+  assert.match(after.result.notes, /stale/);
+});
+
+test("a requeued result is not finished, a thrown error fails the task", async () => {
+  const t = add("issue");
+  const h = handlers();
+  h.runTask = async () => {
+    queue.requeue(t.id);
+    return { ...okResult("failed"), requeued: true };
+  };
+  assert.equal((await runOnce({ ...h, config: cfg() })).ran, 1);
+  assert.equal(queue.get(t.id).status, "queued");
+  assert.equal(queue.get(t.id).attempt, 1);
+  h.runTask = async () => {
+    throw new Error("kaboom");
+  };
+  await runOnce({ ...h, config: cfg() });
+  const after = queue.get(t.id);
+  assert.equal(after.status, "failed");
+  assert.match(after.result.notes, /kaboom/);
+});
+
+test("a finished child triggers the parent summary hook", async () => {
+  const parent = add("issue", { dedupe_key: "p" });
+  queue.claimNext();
+  add("child", { parent_id: parent.id, dedupe_key: "c1" });
+  const h = handlers();
+  const calls = [];
+  h.fanout = { postSummary: async (p) => calls.push(p.id) };
+  await runOnce({ ...h, config: cfg({ max_concurrent: 5 }) });
+  assert.deepEqual(calls, [parent.id]);
+});
+
+test("main --once runs a single pass and returns", async () => {
+  const h = handlers();
+  add("issue");
+  await main(["--once"], { ...h, config: cfg() });
+  assert.equal(queue.list({ status: "done" }).length, 1);
+});
+
+test("main loop stops on SIGTERM after the current pass", async () => {
+  const h = handlers();
+  const p = main([], { ...h, config: cfg(), loopMs: 60_000 });
+  await new Promise((r) => setTimeout(r, 100));
+  process.emit("SIGTERM");
+  await p; // would hang for 60s if the signal were ignored
+  assert.ok(true);
+});
+
+test("an issue with a Subtasks checklist is fanned out instead of run", async () => {
+  const calls = [];
+  const task = { id: "t_x", kind: "issue", repo: "acme/widgets", spec: { title: "epic", body: "## Subtasks\n- [ ] one\n- [ ] two" } };
+  const d = {
+    ...handlers(),
+    queue,
+    fanout: {
+      planFanout: () => [{ title: "one" }, { title: "two" }],
+      fanOut: async (t) => { calls.push(t.id); return { outcome: "fanned_out", notes: "2 children" }; },
+    },
+  };
+  const out = await dispatch(task, d);
+  assert.deepEqual(calls, ["t_x"]);
+  assert.equal(out.status, "done");
+  assert.equal(out.result.outcome, "fanned_out");
+});
+
+test("an issue without subtasks still goes to runTask", async () => {
+  const h = handlers();
+  const d = { ...h, queue, fanout: { planFanout: () => [], fanOut: async () => { throw new Error("must not run"); } } };
+  const out = await dispatch({ id: "t_y", kind: "issue", repo: "acme/widgets", spec: { title: "x", body: "" } }, d);
+  assert.equal(out.status, "done");
+  assert.deepEqual(h.seen[0], ["runTask", "issue"]);
+});
