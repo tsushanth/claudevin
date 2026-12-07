@@ -25,7 +25,9 @@ test("hosts and extra write paths are passed through; relative worktree rejected
   assert.deepEqual(s.sandbox.filesystem.allowWrite, ["/w/a", "/w/.git/x"]);
   assert.equal(s.sandbox.failIfUnavailable, false);
   assert.throws(() => buildSettings({ worktree: "relative" }));
-  assert.equal(defaultDenyReads("/h").length, 7);
+  const d = defaultDenyReads("/h");
+  assert.ok(d.length >= 7);
+  for (const p of ["/h/.ssh", "/h/.gradle/gradle.properties", "/h/Documents/apple_dev", "/h/private_keys", "/h/.ops-harness"]) assert.ok(d.includes(p), p);
 });
 
 test("writeSettings writes valid JSON and returns the path", () => {

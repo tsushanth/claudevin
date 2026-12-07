@@ -11,7 +11,11 @@ import { secretToolRules } from "./claude-runner.mjs";
  * @returns {string[]}
  */
 export function defaultDenyReads(home = os.homedir()) {
-  return [".ssh", ".aws", ".config/gh", ".claude", ".gnupg", ".netrc", ".mcp.json"].map((p) => path.join(home, p));
+  return [
+    ".ssh", ".aws", ".config/gh", ".claude", ".gnupg", ".netrc", ".mcp.json",
+    ".config/gcloud", ".docker", ".kube", ".fly", ".npmrc", ".git-hooks", ".ops-harness",
+    ".gradle/gradle.properties", "Documents/apple_dev", "private_keys", "Library/Keychains",
+  ].map((p) => path.join(home, p));
 }
 
 /**

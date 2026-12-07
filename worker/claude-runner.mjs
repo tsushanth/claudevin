@@ -23,7 +23,11 @@ export const BASE_DISALLOWED_TOOLS = [
 const WEB_TOOLS = ["WebFetch", "WebSearch"];
 
 /** Secret locations the model may not read or edit (paths relative to the home directory). */
-export const SECRET_HOME_PATHS = ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.netrc", "~/.gnupg", "~/.mcp.json"];
+export const SECRET_HOME_PATHS = [
+  "~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.netrc", "~/.gnupg", "~/.mcp.json",
+  "~/.config/gcloud", "~/.docker", "~/.kube", "~/.fly", "~/.npmrc", "~/.git-hooks", "~/.ops-harness",
+  "~/.gradle/gradle.properties", "~/Documents/apple_dev", "~/private_keys", "~/Library/Keychains",
+];
 
 /**
  * Read and edit deny rules for secret locations.
@@ -32,7 +36,7 @@ export const SECRET_HOME_PATHS = ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude
 export function secretToolRules() {
   const rules = [];
   for (const p of SECRET_HOME_PATHS) {
-    const glob = p.endsWith(".json") || p.endsWith(".netrc") ? p : `${p}/**`;
+    const glob = /\.(json|properties)$|\.(netrc|npmrc)$/.test(p) ? p : `${p}/**`;
     rules.push(`Read(${glob})`, `Edit(${glob})`);
   }
   rules.push("Read(**/.env*)", "Edit(**/.env*)", "Edit(**/.git/**)");
