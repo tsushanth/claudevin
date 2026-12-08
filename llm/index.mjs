@@ -146,6 +146,7 @@ export function validateLlmConfig(llm) {
     }
     if (p === "anthropic-api" && !cfg.model) problems.push(`${where}.model is required for anthropic-api`);
     if (p === "command" && !cfg.command) problems.push(`${where}.command is required for command`);
+    if (cfg.text_tool_calls !== undefined && typeof cfg.text_tool_calls !== "boolean") problems.push(`${where}.text_tool_calls must be true or false`);
     if (cfg.secrets_from_keychain !== undefined) {
       const m = cfg.secrets_from_keychain;
       if (!m || typeof m !== "object" || Object.values(m).some((v) => typeof v !== "string" || !v)) {

@@ -1,6 +1,7 @@
 // OpenAI Chat Completions transport (OpenRouter, OpenAI, Ollama, vLLM, LM Studio, llama.cpp server).
 // Zero dependencies. The API key is read from the environment at call time and is never
 // written into an error message, a result or a log line.
+import { parseTextToolCalls } from "./text-tool-calls.mjs";
 
 /** Hosts that may be reached over plain http without `allow_insecure_http`. */
 function isLocalHost(hostname) {
@@ -252,7 +253,7 @@ export function fromWireResponse(json) {
 
 /**
  * Build a transport for an OpenAI compatible server.
- * @param {object} providerCfg {base_url, model, api_key_env, headers, temperature, max_output_tokens, request_timeout_ms, allow_insecure_http, openrouter}
+ * @param {object} providerCfg {base_url, model, api_key_env, headers, temperature, max_output_tokens, request_timeout_ms, allow_insecure_http, openrouter, text_tool_calls}
  * @param {object} [deps] {fetch, env}
  */
 export function makeTransport(providerCfg, deps = {}) {
@@ -309,7 +310,13 @@ export function makeTransport(providerCfg, deps = {}) {
         const status = Number(e.code) >= 400 ? Number(e.code) : 502;
         throw httpError(status, JSON.stringify({ error: { message: e.message || "upstream error" } }), host, [key]);
       }
-      return fromWireResponse(json);
+      const out = fromWireResponse(json);
+      // Opt-in: a reply with no structured tool call whose whole text is a clean call to an offered tool.
+      if (cfg.text_tool_calls === true && !out.toolCalls.length && out.stop !== "length" && tools?.length) {
+        const t = parseTextToolCalls(out.text, tools.map((x) => x.name));
+        if (t) return { ...out, text: t.text, toolCalls: t.calls, stop: "tool_calls", textToolCalls: true };
+      }
+      return out;
     },
   };
 }

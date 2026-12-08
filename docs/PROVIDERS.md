@@ -58,6 +58,23 @@ The `openrouter` block is optional. It maps to the `HTTP-Referer` and `X-Title` 
 
 No key needed. Pick a model that supports tool calling; one without it cannot drive the agent loop. Local models are slow, so raise `request_timeout_ms`.
 
+### Models that write tool calls as text (`text_tool_calls`)
+
+Some small models (qwen2.5-coder at 7B and below behind Ollama, for example) answer with the tool call as plain text, such as `{"name": "read_file", "arguments": {...}}`, instead of the structured `tool_calls` field. The agent loop then sees a reply with no tool calls, takes it for the final answer and ends the run at turn 1 with no change. Setting `"text_tool_calls": true` on an `openai-compatible` block (or on one role block) makes the transport read such a reply as a tool call. It is off by default and changes nothing for existing configs.
+
+A reply counts as a tool call only when the whole reply is one of these forms and nothing else:
+
+- a JSON object `{"name": ..., "arguments": {...}}` or `{"tool": ..., "input": {...}}` (`parameters` and `args` also work, and `arguments` may be a JSON string);
+- a JSON array of such objects;
+- one or more fenced blocks (three backticks, optionally `json`) that each hold one of the above;
+- one or more Qwen style `<tool_call>{...}</tool_call>` blocks, with optional prose before the first one.
+
+Everything else stays a plain answer: a tool name that was not offered on this request (so a read-only role can never get a write tool this way), malformed or truncated JSON, a reply cut off by the output limit, extra keys, one bad item in an array, and JSON quoted inside prose. Accepted calls go through the same agent loop as structured ones, with the same argument checks, path confinement, command allowlist and size caps. The flag adds no capability and relaxes no check.
+
+```json
+{ "llm": { "provider": "openai-compatible", "base_url": "http://localhost:11434/v1", "model": "qwen2.5-coder:7b", "text_tool_calls": true } }
+```
+
 ## vLLM, LM Studio, llama.cpp server
 
 Any server that implements `POST /chat/completions` with `tools`.
