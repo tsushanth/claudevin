@@ -500,6 +500,7 @@ async function cmdStatus(args, io) {
     cap = "? (config not loaded)";
   }
   io.out(`runs today: ${await ledger.runsToday()} of ${cap}`);
+  if (typeof ledger.lightRunsToday === "function") io.out(`review and lesson runs today (not counted): ${await ledger.lightRunsToday()}`);
 
   const q = await guard.quotaPaused();
   io.out(q.paused ? `quota pause: until ${q.until}` : "quota pause: none");

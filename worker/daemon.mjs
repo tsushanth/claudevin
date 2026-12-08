@@ -6,6 +6,7 @@ import * as queueLib from "../lib/queue.mjs";
 import * as guardLib from "../lib/guard.mjs";
 import * as ledgerLib from "../lib/ledger.mjs";
 import { loadConfig } from "../lib/config.mjs";
+import { LIGHT_KINDS, LIGHT_RUN_FACTOR } from "../lib/ledger.mjs";
 import { runTask as realRunTask } from "./run-task.mjs";
 import { runLLM } from "../llm/index.mjs";
 import { run as realRun } from "../lib/exec.mjs";
@@ -138,19 +139,35 @@ export async function runOnce(deps = {}) {
 
   const running = d.queue.list({ status: "running" }).length;
   const today = d.ledger.runsToday();
-  const slots = Math.min(maxConcurrent - running, maxPerDay - today);
-  if (slots <= 0) return { ran: 0, reason: running >= maxConcurrent ? "max_concurrent" : "max_runs_per_day" };
+  const freeSlots = maxConcurrent - running;
+  let capLeft = maxPerDay - today;
+
+  // Review and lesson tasks (LIGHT_KINDS) do not count against the daily cap, so they can still run when the
+  // cap is used up. They are bounded too: past LIGHT_RUN_FACTOR times the cap they stay queued until tomorrow.
+  const lightDone = typeof d.ledger.lightRunsToday === "function" ? d.ledger.lightRunsToday() : 0;
+  const lightFull = lightDone >= LIGHT_RUN_FACTOR * maxPerDay;
+  const heavyKinds = TASK_KINDS.filter((k) => !LIGHT_KINDS.includes(k));
+  const lightKinds = lightFull ? [] : TASK_KINDS.filter((k) => LIGHT_KINDS.includes(k));
+
+  if (freeSlots <= 0) return { ran: 0, reason: "max_concurrent" };
+  if (capLeft <= 0 && lightKinds.length === 0) return { ran: 0, reason: "max_runs_per_day" };
 
   // Nothing is claimed while a required resource is missing: the tasks stay queued and no model run is spent.
   const wait = await resourceGate(d);
   if (wait) return { ran: 0, ...wait };
 
   const claimed = [];
-  for (let i = 0; i < slots; i++) {
-    const task = d.queue.claimNext({ kinds: TASK_KINDS });
+  for (let i = 0; i < freeSlots; i++) {
+    const kinds = capLeft > 0 ? (lightFull ? heavyKinds : TASK_KINDS) : lightKinds;
+    if (kinds.length === 0) break; // an empty list would mean "any kind" to the queue
+    const task = d.queue.claimNext({ kinds });
     if (!task) break;
     claimed.push(task);
+    if (!LIGHT_KINDS.includes(task.kind)) capLeft--;
   }
+
+  // Cap used up and no review or lesson task was waiting: report the cap, as before.
+  if (claimed.length === 0 && capLeft <= 0) return { ran: 0, reason: "max_runs_per_day" };
 
   const all = Promise.all(
     claimed.map(async (task) => {

@@ -35,7 +35,7 @@ Only content authored by a login in the repo's `allowed_actors` (case-insensitiv
 Before every enqueue the router checks, in order:
 
 1. `quotaPaused()`: skip with `quota_pause`.
-2. `max_runs_per_day`: tasks started today plus tasks currently queued; if at or over the cap, skip with `daily_cap`.
+2. `max_runs_per_day`: tasks started today plus tasks currently queued; if at or over the cap, skip with `daily_cap`. `review` and `lesson` tasks are not counted, started or queued.
 
 Items skipped for these two reasons are not marked as handled, so the next poll retries them (the `since` watermark is also held back). The daemon applies the same cap again when it claims work.
 

@@ -95,6 +95,37 @@ test("respects max_runs_per_day using the ledger", async () => {
   assert.equal(queue.list({ status: "queued" }).length, 1);
 });
 
+test("review and lesson tasks still run after the daily cap is used up, and do not use it", async () => {
+  const h = handlers();
+  add("issue", { dedupe_key: "a" });
+  add("issue", { dedupe_key: "b" });
+  const config = cfg({ max_runs_per_day: 1, max_concurrent: 5 });
+  assert.equal((await runOnce({ ...h, config })).ran, 1);
+  add("lesson", { dedupe_key: "l1" });
+  add("review", { dedupe_key: "r1" });
+  const r = await runOnce({ ...h, config });
+  assert.equal(r.ran, 2);
+  assert.deepEqual(h.seen.map(([, k]) => k).sort(), ["issue", "lesson", "review"]);
+  assert.equal(queue.list({ status: "queued" }).filter((t) => t.kind === "issue").length, 1);
+  const again = await runOnce({ ...h, config });
+  assert.equal(again.ran, 0);
+  assert.equal(again.reason, "max_runs_per_day");
+});
+
+test("review and lesson tasks stop at four times the daily cap", async () => {
+  const h = handlers();
+  const config = cfg({ max_runs_per_day: 1, max_concurrent: 20 });
+  for (let i = 0; i < 6; i++) add("lesson", { dedupe_key: "l" + i });
+  const r = await runOnce({ ...h, config });
+  assert.equal(r.ran, 6); // 6 > 4: the check happens once per pass, so the whole batch is claimed
+  add("lesson", { dedupe_key: "late" });
+  add("issue", { dedupe_key: "i" });
+  const next = await runOnce({ ...h, config });
+  assert.equal(next.ran, 1);
+  assert.deepEqual(h.seen.at(-1), ["runTask", "issue"]);
+  assert.equal(queue.list({ status: "queued" }).filter((t) => t.kind === "lesson").length, 1);
+});
+
 test("does nothing while the quota is paused", async () => {
   const h = handlers();
   add("issue");
