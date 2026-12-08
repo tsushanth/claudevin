@@ -7,6 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { stateDir, repoSlug } from "../lib/paths.mjs";
+import { loadPlaybook } from "./playbooks.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const PROMPT_DIR = path.join(HERE, "prompts");
@@ -374,12 +375,20 @@ export function loadGuardrails() {
 /**
  * Build the worker prompt for an implementation task from prompts/task.md.
  * @param {{spec?: {title?: string, body?: string}}} task
- * @param {{context?: string}} [parts]
+ * When spec.playbook names an owner playbook, a "## Playbook" section follows
+ * the context; a missing or invalid one leaves the prompt unchanged and pushes
+ * a note onto parts.notes.
+ * @param {{context?: string, notes?: string[], playbookDir?: string}} [parts]
  * @returns {string}
  */
 export function buildTaskPrompt(task, parts = {}) {
   const spec = (task && task.spec) || {};
-  const context = parts.context ? `\n${parts.context.trim()}\n` : "";
+  let context = parts.context ? `\n${parts.context.trim()}\n` : "";
+  if (spec.playbook) {
+    const pb = loadPlaybook(spec.playbook, parts.playbookDir);
+    if (pb.text) context += `\n## Playbook\n\n${pb.text}\n`;
+    else if (Array.isArray(parts.notes)) parts.notes.push(pb.note);
+  }
   return renderTemplate(loadPrompt("task"), {
     title: spec.title || "",
     body: spec.body || "(no description)",

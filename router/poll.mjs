@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isoWeekKey, shouldRunWeekly } from "./schedules.mjs";
+import { playbookFromLabels } from "../knowledge/playbooks.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
 const AWAITING_LABEL = "awaiting-approval";
@@ -202,6 +203,9 @@ async function pollIssues(ctx, repo, rc, rs, result) {
       result.skipped.push({ reason: "issue_author_not_allowed", actor: author ?? null, ...ref });
       continue;
     }
+    const spec = { title: issue.title, body: issue.body || "", branch_hint: slugify(issue.title, `issue-${n}`) };
+    const playbook = playbookFromLabels(issue.labels);
+    if (playbook) spec.playbook = playbook;
     const out = await tryEnqueue(
       ctx,
       result,
@@ -211,7 +215,7 @@ async function pollIssues(ctx, repo, rc, rs, result) {
         priority: PRIORITY.issue,
         dedupe_key: `issue:${repo}#${n}:${issue.updated_at}`,
         source: { type: "issue", number: n, url: issue.html_url, actor },
-        spec: { title: issue.title, body: issue.body || "", branch_hint: slugify(issue.title, `issue-${n}`) },
+        spec,
       },
       ref,
     );

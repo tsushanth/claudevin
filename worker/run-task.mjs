@@ -350,8 +350,9 @@ export async function runTask(task, deps = {}) {
     // 5. Prompt and model run.
     const k = d.knowledge;
     const context = k.getContext ? await k.getContext(task.repo, task) : "";
+    const promptNotes = [];
     const prompt = k.buildTaskPrompt
-      ? k.buildTaskPrompt(task, { context })
+      ? k.buildTaskPrompt(task, { context, notes: promptNotes })
       : `Task: ${task.spec?.title || ""}\n\n${task.spec?.body || ""}\n\n${context || ""}\n\nMake the change and run the tests. Do not commit or push.`;
     const run = await d.runClaude({
       role: "implement",
@@ -448,6 +449,7 @@ export async function runTask(task, deps = {}) {
       notes = `draft PR opened, tests ${tests.status}`;
     }
     if (device.status !== "none") notes += `, device ${device.status}`;
+    if (promptNotes.length) notes += `; ${promptNotes.join("; ")}`;
     if (device.status === "skipped" && pr.number) {
       try {
         if (typeof d.github.ensureLabel === "function") await d.github.ensureLabel(task.repo, { name: DEVICE_LABEL, color: "fbca04", description: "Device tests did not run; check on a phone before merging" }, { gh: d.gh });
