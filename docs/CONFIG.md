@@ -32,7 +32,7 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `max_concurrent` | 1 | Tasks running at once across all repos. |
-| `max_runs_per_day` | 6 | Runs started per local day. Also checked when the router enqueues. |
+| `max_runs_per_day` | 6 | Runs started per local day. Also checked when the router enqueues. `review` and `lesson` tasks (cheap follow-ups to PRs) do not count; they stop at 4 times this number per day. |
 | `max_turns` | 40 | Claude turn cap per run. |
 | `timeout_min` | 20 | Wall clock limit per run, in minutes. |
 | `quota_pause_hours` | 6 | How long to stop starting runs after a usage or rate limit message. |

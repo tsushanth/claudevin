@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isoWeekKey, shouldRunWeekly } from "./schedules.mjs";
+import { isLightKind } from "../lib/ledger.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
 const AWAITING_LABEL = "awaiting-approval";
@@ -136,7 +137,8 @@ function enabledRepoConfig(config, name) {
 async function capReached(ctx) {
   const started = await ctx.ledger.runsToday();
   const queued = await ctx.queue.list({ status: "queued" });
-  return started + queued.length >= ctx.maxRunsPerDay;
+  // Review and lesson tasks are exempt from the daily cap (lib/ledger.mjs LIGHT_KINDS), so queued ones do not count.
+  return started + queued.filter((t) => !isLightKind(t.kind)).length >= ctx.maxRunsPerDay;
 }
 
 /**
