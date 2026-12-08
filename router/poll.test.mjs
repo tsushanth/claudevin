@@ -309,6 +309,29 @@ test("cap counts runs already started today", async () => {
   assert.deepEqual(reasons(r), ["daily_cap"]);
 });
 
+test("a capped poll makes no GitHub calls and does not move watermarks", async () => {
+  const w = world();
+  addIssue(w, { n: 24 });
+  ledger.appendEvent({ type: "task_started", task_id: "t_y", repo: REPO });
+  const r = await poll(w, mkConfig({ maxRuns: 1 }));
+  assert.deepEqual(r.enqueued, []);
+  assert.deepEqual(reasons(r), ["daily_cap"]);
+  assert.equal(w.calls.length, 0, "no gh calls while the daily cap is reached");
+  // With room again the deferred issue is still found (nothing was marked handled).
+  const r2 = await poll(w, mkConfig({ maxRuns: 5 }));
+  assert.equal(r2.enqueued.length, 1);
+});
+
+test("a quota-paused poll makes no GitHub calls", async () => {
+  const w = world();
+  addIssue(w, { n: 31 });
+  setQuotaPause(2);
+  const r = await poll(w, mkConfig());
+  assert.deepEqual(reasons(r), ["quota_pause"]);
+  assert.equal(w.calls.length, 0);
+  clearQuotaPause();
+});
+
 test("quota pause stops enqueueing and recovers afterwards", async () => {
   const w = world();
   addIssue(w, { n: 30 });
