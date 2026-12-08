@@ -7,7 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { loadConfig, repoConfig } from "../lib/config.mjs";
 import { defaultGh, ghJson, listIssues, listPulls } from "../lib/github.mjs";
-import { appendEvent, runsToday } from "../lib/ledger.mjs";
+import { appendEvent, runsToday, isLightKind } from "../lib/ledger.mjs";
 import { quotaPaused } from "../lib/guard.mjs";
 import * as queue from "../lib/queue.mjs";
 import { run as realRun } from "../lib/exec.mjs";
@@ -227,7 +227,7 @@ export async function runScouts(deps = {}) {
     const p = await isPaused();
     if (p && p.paused) return { reason: "quota_pause", until: p.until ?? null };
     const started = await led.runsToday();
-    const queued = (await q.list({ status: "queued" })).length;
+    const queued = (await q.list({ status: "queued" })).filter((t) => !isLightKind(t.kind)).length;
     if (started + queued + result.created.length >= maxRuns) return { reason: "daily_cap" };
     return null;
   };

@@ -6,7 +6,7 @@ The worker turns one queued task into a draft pull request. Code: `worker/claude
 ## How a run works
 
 1. `daemon.runOnce` requeues stale running tasks, stops if the quota pause file is active, then claims
-   up to `min(max_concurrent - running, max_runs_per_day - runsToday)` tasks and dispatches by kind:
+   up to `min(max_concurrent - running, max_runs_per_day - runsToday)` tasks (`review` and `lesson` tasks do not use the daily cap and keep running after it is reached, up to 4 times the cap per day) and dispatches by kind:
    `issue|comment|scheduled|child` to `runTask`, `review` to `reviewer.reviewPr`, `lesson` to
    `knowledge.captureLesson`, `wiki` to `knowledge.generateWiki`. Unknown kinds are marked `skipped`.
    After a child task finishes, `fanout.postSummary(parent)` is called if that module exists.
