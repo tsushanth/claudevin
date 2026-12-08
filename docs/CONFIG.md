@@ -53,6 +53,7 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | `max_diff_lines` | 150 | Added plus removed lines allowed. Larger diffs are rejected. |
 | `wiki.enabled` | false | Generate a weekly read-only wiki summary kept outside the repo. |
 | `wiki.cron` | `weekly` | Schedule keyword; currently once per ISO week. |
+| `schedules` | `[]` | Recurring tasks: `[{"name": "deps-cleanup", "title": "...", "body": "...", "every": "daily"\|"weekly"}]`. `name` is a unique slug, `title` and `every` are required, unknown keys are rejected. Each becomes an `issue` task once per UTC day or ISO week. Scheduled tasks count against `max_runs_per_day` like any other task, so too many can crowd out issue work. See [ROUTER.md](ROUTER.md). |
 | `reviewer.enabled` | true | Post one comment-only review on the agent's own PRs. |
 | `reviewer.branch_prefixes` | `["claude/"]` | Branch prefixes that count as agent PRs for review and lessons. |
 | `oversight` | none | Per-repo override of the global `oversight` block (same keys except `digest`; the keys you give win). |
