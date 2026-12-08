@@ -57,6 +57,14 @@ test("validateLlmConfig flags missing fields, bad roles and literal keys", () =>
   assert.ok(PROVIDER_NAMES.includes("command"));
 });
 
+test("validateLlmConfig accepts a boolean text_tool_calls and flags any other value", () => {
+  const base = { provider: "openai-compatible", base_url: "http://localhost:11434/v1", model: "m" };
+  assert.deepEqual(validateLlmConfig({ ...base, text_tool_calls: true }), []);
+  assert.deepEqual(validateLlmConfig({ ...base, text_tool_calls: false }), []);
+  assert.ok(validateLlmConfig({ ...base, text_tool_calls: "yes" }).some((x) => /text_tool_calls/.test(x)));
+  assert.ok(validateLlmConfig({ ...base, roles: { implement: { text_tool_calls: 1 } } }).some((x) => /llm\.roles\.implement\.text_tool_calls/.test(x)));
+});
+
 test("secrets_from_keychain fills env for non-claude providers only, env wins", async () => {
   let got = null;
   const providers = {

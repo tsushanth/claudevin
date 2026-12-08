@@ -23,7 +23,10 @@ so callers do not care which backend ran.
    The first user message is `opts.prompt`.
 3. Each turn calls `transport.chat(...)`. Tool calls run in order (at most 8
    per turn; extras get an error result). Results go back as one `tool`
-   message. A reply with no tool calls ends the run with `ok: true`.
+   message. A reply with no tool calls ends the run with `ok: true`. (With
+   `text_tool_calls: true` on an openai-compatible provider, a reply that is
+   only a clean text tool call to an offered tool counts as a tool call; see
+   `docs/PROVIDERS.md`.)
 4. Stops: `maxTurns` (default 40) gives `ok:false, subtype:"error_max_turns"`;
    `timeoutMs` aborts via `AbortController` and gives `timedOut:true`
    (`subtype:"error_timeout"`, `code:124`); 4 identical tool calls in a row
