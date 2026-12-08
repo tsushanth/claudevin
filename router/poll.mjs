@@ -484,6 +484,19 @@ export async function pollOnce(deps = {}) {
   const state = loadState(ctx.stateDir);
   const startedAt = ctx.now();
 
+  // Nothing can be enqueued while the daily cap is reached or the quota is paused, so do not spend GitHub
+  // API calls listing every repo just to defer each item again. Watermarks stay as they are, so the items
+  // are picked up on the first poll with room (2026-12-07: about 540 calls per cycle, 4 cycles an hour).
+  const paused = await ctx.quotaPaused();
+  if (paused && paused.paused) {
+    result.skipped.push({ reason: "quota_pause", until: paused.until ?? null, scope: "all" });
+    return result;
+  }
+  if (await capReached(ctx)) {
+    result.skipped.push({ reason: "daily_cap", scope: "all" });
+    return result;
+  }
+
   for (const repo of Object.keys(ctx.config.repos || {})) {
     const rc = enabledRepoConfig(ctx.config, repo);
     if (!rc) continue;
