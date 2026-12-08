@@ -81,6 +81,8 @@ agentctl poll                      one pass over GitHub
 agentctl work [--once]             run the worker
 agentctl queue [--status s]        list tasks
 agentctl enqueue <repo> <title> [--body text]
+agentctl cancel <task-id>          drop a queued task (marked skipped; its dedupe key
+                                   still blocks the same trigger for 24h)
 agentctl report [--out file]       static HTML report
 agentctl pause <hours> | resume    manual quota pause
 agentctl config-check              validate config, gh login, claude binary

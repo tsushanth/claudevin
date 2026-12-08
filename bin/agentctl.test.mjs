@@ -260,3 +260,23 @@ test("approvals lists pending approval requests; factory digest prints and --sen
   assert.equal(await main(["factory", "digest", "--send"], e.io), 0);
   assert.match(e.out.join("\n"), /digest: sent \(notify: yes, comment: no\)/);
 });
+
+test("cancel drops a queued task, refuses non-queued ones, and checks the id", () => {
+  assert.match(USAGE, /cancel <task-id>/);
+  const e = run(["enqueue", REPO, "Cancel me"]);
+  assert.equal(e.code, 0, e.err);
+  const id = e.out.match(/enqueued (t_\S+)/)[1];
+  const c = run(["cancel", id]);
+  assert.equal(c.code, 0, c.err);
+  assert.match(c.out, new RegExp(`cancelled ${id}`));
+  const task = JSON.parse(fs.readFileSync(path.join(stateDir, "queue", `${id}.json`), "utf8"));
+  assert.equal(task.status, "skipped");
+  assert.equal(task.result.outcome, "cancelled");
+  const again = run(["cancel", id]);
+  assert.equal(again.code, 1);
+  assert.match(again.err, /is skipped, not queued; left unchanged/);
+  assert.equal(run(["cancel", "t_nope"]).code, 1);
+  assert.equal(run(["cancel", "../x"]).code, 2);
+  assert.equal(run(["cancel"]).code, 2);
+  assert.equal(run(["cancel", "a", "b"]).code, 2);
+});
