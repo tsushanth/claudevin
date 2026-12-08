@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { useTempState } from "../test/helpers.mjs";
+import { loadPlaybook, playbookFromLabels, PLAYBOOK_MAX_CHARS } from "./playbooks.mjs";
 import {
   addLesson,
   listLessons,
@@ -156,6 +158,40 @@ test("task prompt includes the title, body, context and guardrails", () => {
   assert.ok(p.includes("## Repo notes"));
   assert.ok(p.includes("git push"));
   assert.ok(!p.includes("{{"));
+});
+
+test("playbooks: valid names load, bad names and missing files leave the prompt unchanged", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pb-"));
+  const dir = path.join(root, "playbooks");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "add-endpoint.md"), "Step one: add the route.\n");
+  fs.writeFileSync(path.join(dir, "long.md"), "x".repeat(PLAYBOOK_MAX_CHARS + 500));
+  fs.writeFileSync(path.join(root, "secret.md"), "outside");
+  try {
+    assert.equal(loadPlaybook("add-endpoint", dir).text, "Step one: add the route.");
+    assert.equal(loadPlaybook("long", dir).text.length, PLAYBOOK_MAX_CHARS);
+    for (const bad of ["../secret", "a/b", "secret.md", "..", "Add-Endpoint", "", "x".repeat(41), null]) {
+      const r = loadPlaybook(bad, dir);
+      assert.equal(r.text, null, String(bad));
+      assert.match(r.note, /invalid/);
+    }
+    assert.deepEqual(loadPlaybook("nope", dir), { text: null, note: "playbook nope not found" });
+    assert.equal(playbookFromLabels([{ name: "claude-agent" }, { name: "playbook: add-endpoint" }]), "add-endpoint");
+    assert.equal(playbookFromLabels(["bug"]), null);
+
+    const task = (playbook) => ({ spec: { title: "T", body: "B", playbook } });
+    const p = buildTaskPrompt(task("add-endpoint"), { context: "## Repo notes\n\nhi", playbookDir: dir });
+    assert.ok(p.indexOf("## Repo notes") < p.indexOf("## Playbook\n\nStep one: add the route."));
+    assert.ok(p.indexOf("## Playbook") < p.indexOf("## Rules"));
+    const notes = [];
+    const base = buildTaskPrompt(task(undefined), { playbookDir: dir });
+    assert.equal(buildTaskPrompt(task("nope"), { playbookDir: dir, notes }), base);
+    assert.equal(buildTaskPrompt(task("../secret"), { playbookDir: dir, notes }), base);
+    assert.deepEqual(notes.length, 2);
+    assert.match(notes[0], /not found/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("guardrails mention the required rules", () => {

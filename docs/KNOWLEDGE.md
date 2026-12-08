@@ -44,6 +44,10 @@ All writes are atomic (temp file in the same directory, then rename). `prune(rep
 
 The always-on rules are not part of this text. The worker injects `prompts/guardrails.md` itself (`loadGuardrails()`), or builds the whole prompt with `buildTaskPrompt(task, {context})` from `prompts/task.md`.
 
+## Playbooks
+
+Owner-written procedures for repeated kinds of task. Put `<name>.md` in `playbooks/` next to the config file (default `config/playbooks/`, see `example.md`) and add the label `playbook:<name>` to the issue. The router copies the name into `spec.playbook`; `buildTaskPrompt` adds the file as a `## Playbook` section after the context, capped at 4000 characters (`knowledge/playbooks.mjs`). Names must match `^[a-z0-9-]{1,40}$`, so no path outside that directory is read. A missing or invalid playbook leaves the prompt unchanged and adds a note to the task result instead of failing.
+
 ## Lesson capture
 
 Reads the merged PR (diff, reviews, comments) through `lib/github.mjs`, runs claude with `Read, Glob, Grep` only and `max_turns 6`, and expects `{"lessons":[{"text":"...","tags":["..."]}]}`. The first JSON object in the answer is used. At most 2 lessons of at most 200 characters are kept. A lesson is rejected when it matches a secret pattern, contains a URL with a token or credentials, mentions a PR or issue number, or cites a file path with a line number. Each stored lesson appends a `lesson_added` ledger event.

@@ -105,6 +105,14 @@ const poll = (w, config, now = NOW) => pollOnce({ config, gh: w.gh, now: () => n
 const tasks = () => queue.list();
 const reasons = (r) => r.skipped.map((s) => s.reason);
 
+test("a playbook:<name> label sets spec.playbook", async () => {
+  const w = world();
+  addIssue(w, { n: 1 });
+  w.issues[0].labels.push({ name: "playbook:add-endpoint" });
+  await poll(w, mkConfig());
+  assert.equal(tasks()[0].spec.playbook, "add-endpoint");
+});
+
 test("mention and allowed-actor helpers", () => {
   assert.equal(hasMention("hey @claude fix"), true);
   assert.equal(hasMention("@Claude, fix"), true);
