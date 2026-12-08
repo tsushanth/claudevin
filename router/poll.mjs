@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isoWeekKey, shouldRunWeekly } from "./schedules.mjs";
+import { isoWeekKey, periodKey, shouldRunWeekly } from "./schedules.mjs";
 import { isLightKind } from "../lib/ledger.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
@@ -22,7 +22,7 @@ const MAX_TRACKED = 500;
 const DAY_MS = 86400000;
 
 // Task priorities: higher number is claimed first by the queue.
-const PRIORITY = { comment: 7, issue: 5, review: 4, lesson: 2, wiki: 1 };
+const PRIORITY = { comment: 7, issue: 5, review: 4, schedule: 3, lesson: 2, wiki: 1 };
 
 /**
  * True when the text contains the literal token @claude (case-insensitive,
@@ -63,7 +63,7 @@ function defaultStateDir() {
 }
 
 function emptyRepoState() {
-  return { since: null, comments_since: null, comments: [], review_comments_since: null, review_comments: [], issues: {},wiki_week: null, merged: [], closed: [], lessons: [], reviews: {} };
+  return { since: null, comments_since: null, comments: [], review_comments_since: null, review_comments: [], issues: {},wiki_week: null, schedules: {}, merged: [], closed: [], lessons: [], reviews: {} };
 }
 
 /**
@@ -472,6 +472,28 @@ async function pollWiki(ctx, repo, rc, rs, result, now) {
   if (out.handled) rs.wiki_week = week;
 }
 
+// Owner-defined recurring tasks. Title and body come only from the config file.
+async function pollSchedules(ctx, repo, rc, rs, result, now) {
+  for (const s of rc.schedules || []) {
+    const period = periodKey(s.every, now);
+    if (rs.schedules[s.name] === period) continue;
+    const out = await tryEnqueue(
+      ctx,
+      result,
+      {
+        kind: "issue",
+        repo,
+        priority: PRIORITY.schedule,
+        dedupe_key: `schedule:${repo}:${s.name}:${period}`,
+        source: { type: "schedule", number: null, url: null, actor: "schedule" },
+        spec: { title: s.title, body: s.body, branch_hint: null },
+      },
+      { repo, schedule: s.name, period },
+    );
+    if (out.handled) rs.schedules[s.name] = period;
+  }
+}
+
 /**
  * Poll every enabled repo once and enqueue tasks for trusted events.
  *
@@ -512,6 +534,7 @@ export async function pollOnce(deps = {}) {
       await pollReviewComments(ctx, repo, rc, rs, result, prefixes, startedAt);
       await pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt);
       await pollWiki(ctx, repo, rc, rs, result, startedAt);
+      await pollSchedules(ctx, repo, rc, rs, result, startedAt);
       // Advance the watermark only when nothing was deferred by cap or quota.
       const deferred = result.skipped.slice(before).some((s) => s.reason === "daily_cap" || s.reason === "quota_pause");
       if (!deferred) rs.since = new Date(startedAt.getTime() - 60000).toISOString();

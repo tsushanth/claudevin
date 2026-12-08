@@ -16,6 +16,9 @@ For every enabled repo in `config/repos.json`:
 | PR on those branches merged since the last poll | `lesson` (plus ledger `pr_merged`) | `lesson:<repo>#<pr>` |
 | PR on those branches closed without merging | ledger `pr_closed` only | n/a |
 | `wiki.cron` is `weekly`, once per ISO week | `wiki` | `wiki:<repo>:<YYYY-Www>` |
+| Entry in the repo's `schedules`, once per UTC day (`daily`) or ISO week (`weekly`) | `issue` with `source.type: "schedule"` | `schedule:<repo>:<name>:<YYYY-MM-DD or YYYY-Www>` |
+
+Scheduled task title and body come only from the owner's config file. They share `max_runs_per_day` and the quota pause with all other work; a deferred schedule is retried on the next poll in the same period.
 
 Comments on an agent PR (head branch with a configured prefix, same repo) become `comment` tasks with `source.type: "pr"` and `spec.continue_branch` set to the PR branch, so the worker continues on that branch instead of starting a new one. `@claude` comments on a PR that is not an agent PR are skipped (`not_agent_pr`).
 
@@ -39,11 +42,11 @@ Before every enqueue the router checks, in order:
 
 Items skipped for these two reasons are not marked as handled, so the next poll retries them (the `since` watermark is also held back). The daemon applies the same cap again when it claims work.
 
-Priorities (higher is claimed first): comment 7, issue 5, review 4, lesson 2, wiki 1.
+Priorities (higher is claimed first): comment 7, issue 5, review 4, schedule 3, lesson 2, wiki 1.
 
 ## State
 
-`<stateDir>/router.json` (default `~/.claudevin/router.json`), written atomically (temp file then rename). Per repo: `since` watermark, comment watermark, handled comment ids, handled issue labeling events and update stamps, last wiki ISO week, seen merged and closed PR numbers, lessons enqueued, reviewed head sha per PR. Lists are capped at 500 entries. Delete the file to start fresh; the first poll then looks back 24 hours for comments and 7 days for merged or closed PRs, and picks up every currently labeled open issue.
+`<stateDir>/router.json` (default `~/.claudevin/router.json`), written atomically (temp file then rename). Per repo: `since` watermark, comment watermark, handled comment ids, handled issue labeling events and update stamps, last wiki ISO week, last period per schedule name, seen merged and closed PR numbers, lessons enqueued, reviewed head sha per PR. Lists are capped at 500 entries. Delete the file to start fresh; the first poll then looks back 24 hours for comments and 7 days for merged or closed PRs, and picks up every currently labeled open issue.
 
 ## Skip reasons
 

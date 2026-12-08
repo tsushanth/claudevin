@@ -28,3 +28,17 @@ export function isoWeekKey(date) {
 export function shouldRunWeekly(state, now) {
   return (state?.wiki_week ?? null) !== isoWeekKey(now);
 }
+
+/**
+ * Period key for a recurring schedule: "YYYY-MM-DD" (UTC) for daily, the ISO week key for weekly.
+ * @param {"daily"|"weekly"} every
+ * @param {Date|string|number} now
+ * @returns {string}
+ */
+export function periodKey(every, now) {
+  if (every === "weekly") return isoWeekKey(now);
+  if (every !== "daily") throw new Error(`periodKey: unknown frequency ${JSON.stringify(every)}`);
+  const d = new Date(now);
+  if (Number.isNaN(d.getTime())) throw new Error("periodKey: invalid date");
+  return d.toISOString().slice(0, 10);
+}

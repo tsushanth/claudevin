@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isoWeekKey, shouldRunWeekly } from "./schedules.mjs";
+import { isoWeekKey, periodKey, shouldRunWeekly } from "./schedules.mjs";
+
+test("periodKey: UTC date for daily, ISO week for weekly", () => {
+  assert.equal(periodKey("daily", "2026-12-08T23:59:59Z"), "2026-12-08");
+  assert.equal(periodKey("daily", "2026-12-09T00:00:00Z"), "2026-12-09");
+  assert.equal(periodKey("weekly", "2026-12-08T09:00:00Z"), "2026-W50");
+  assert.throws(() => periodKey("hourly", "2026-12-08T09:00:00Z"));
+});
 
 test("isoWeekKey basic dates", () => {
   assert.equal(isoWeekKey("2026-12-07T12:00:00Z"), "2026-W50");

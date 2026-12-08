@@ -360,6 +360,41 @@ test("weekly wiki is enqueued once per ISO week", async () => {
   assert.equal(loadState(st.dir).repos[REPO].wiki_week, "2026-W51");
 });
 
+const SCHEDULES = [
+  { name: "triage", title: "Daily triage", body: "Look at open bugs.", every: "daily" },
+  { name: "deps", title: "Weekly deps", every: "weekly" },
+];
+
+test("schedules: daily once per UTC day, weekly once per ISO week, text from config", async () => {
+  const w = world();
+  const cfg = mkConfig({ reviewer: false, extra: { schedules: SCHEDULES } });
+  const r1 = await poll(w, cfg);
+  assert.equal(r1.enqueued.length, 2);
+  const daily = tasks().find((t) => t.dedupe_key === `schedule:${REPO}:triage:2026-12-08`);
+  assert.equal(daily.kind, "issue");
+  assert.equal(daily.priority, 3);
+  assert.equal(daily.source.type, "schedule");
+  assert.deepEqual([daily.spec.title, daily.spec.body], ["Daily triage", "Look at open bugs."]);
+  assert.ok(tasks().some((t) => t.dedupe_key === `schedule:${REPO}:deps:2026-W50`));
+  assert.deepEqual((await poll(w, cfg, new Date("2026-12-08T23:59:00Z"))).enqueued, []);
+  const r3 = await poll(w, cfg, new Date("2026-12-09T00:01:00Z"));
+  assert.equal(r3.enqueued.length, 1);
+  assert.ok(tasks().some((t) => t.dedupe_key === `schedule:${REPO}:triage:2026-12-09`));
+  assert.equal((await poll(w, cfg, new Date("2026-12-14T10:00:00Z"))).enqueued.length, 2);
+  assert.deepEqual(loadState(st.dir).repos[REPO].schedules, { triage: "2026-12-14", deps: "2026-W51" });
+});
+
+test("schedules deferred by the daily cap are retried on the next poll in the same period", async () => {
+  const w = world();
+  const r = await poll(w, mkConfig({ maxRuns: 1, reviewer: false, extra: { schedules: SCHEDULES } }));
+  assert.equal(r.enqueued.length, 1);
+  assert.deepEqual(reasons(r), ["daily_cap"]);
+  assert.equal(loadState(st.dir).repos[REPO].schedules.deps, undefined);
+  const r2 = await poll(w, mkConfig({ maxRuns: 5, reviewer: false, extra: { schedules: SCHEDULES } }));
+  assert.equal(r2.enqueued.length, 1);
+  assert.ok(tasks().some((t) => t.dedupe_key === `schedule:${REPO}:deps:2026-W50`));
+});
+
 test("review tasks: agent branches only, once per head sha, forks and strangers skipped", async () => {
   const w = world();
   addPr(w, { n: 40, ref: "claude/a", sha: "aaa" });
