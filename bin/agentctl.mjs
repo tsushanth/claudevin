@@ -19,6 +19,7 @@ commands:
   queue [--status <status>]      list tasks
   enqueue <repo> <title> [--body <text>]
                                  create a manual task (repo must be enabled in config)
+  cancel <task-id>               drop a queued task before it runs (running or finished tasks are left alone)
   report [--out <file>]          write the HTML report
   pause <hours>                  stop starting new runs for N hours
   resume                         clear a pause
@@ -260,6 +261,22 @@ async function cmdEnqueue(args, io) {
     return 1;
   }
   io.out(`enqueued ${task.id} for ${repo}`);
+  return 0;
+}
+
+async function cmdCancel(args, io) {
+  const { positional } = parseArgs(args, {});
+  if (positional.length !== 1) throw new UsageError("cancel needs exactly one <task-id>");
+  const id = positional[0];
+  if (!/^[A-Za-z0-9_.-]+$/.test(id) || id.startsWith(".")) throw new UsageError(`invalid task id: ${JSON.stringify(id)}`);
+  const queue = await loadModule("lib/queue.mjs", io);
+  const task = await queue.cancel(id);
+  if (!task) {
+    const cur = await queue.get(id);
+    io.err(cur ? `cancel: ${id} is ${cur.status}, not queued; left unchanged` : `cancel: no such task ${id}`);
+    return 1;
+  }
+  io.out(`cancelled ${task.id} (now skipped; the same trigger will not re-enqueue for 24h)`);
   return 0;
 }
 
@@ -555,6 +572,8 @@ export async function main(argv, overrides = {}) {
         return await cmdQueue(rest, io);
       case "enqueue":
         return await cmdEnqueue(rest, io);
+      case "cancel":
+        return await cmdCancel(rest, io);
       case "report":
         return await cmdReport(rest, io);
       case "pause":
