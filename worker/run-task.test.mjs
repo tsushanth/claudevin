@@ -10,6 +10,7 @@ import { readEvents } from "../lib/ledger.mjs";
 import * as queue from "../lib/queue.mjs";
 import { quotaPaused } from "../lib/guard.mjs";
 import { runTask, branchName, NOTE_MARKER } from "./run-task.mjs";
+import { parseTestsSha } from "../factory/policy.mjs";
 
 const KEY = "ANTHROPIC" + "_API_KEY"; // concatenated so secret scanners ignore the fixture
 
@@ -235,6 +236,19 @@ test("a PR from a comment or a review does not claim to close anything", async (
   const res = await runTask(makeTask({ source: { type: "comment", number: 12, url: `https://github.com/${REPO}/issues/12#c1`, actor: "owner" } }), d);
   assert.equal(res.outcome, "pr_opened", res.notes);
   assert.doesNotMatch(d.github.calls.pulls[0].body, /Closes #/);
+});
+
+test("the PR header names the exact commit the tests ran on (the pushed head), and only for a passing run", async () => {
+  const d = deps();
+  const res = await runTask(makeTask(), d);
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  const body = d.github.calls.pulls[0].body;
+  const pushed = git(remote, "rev-parse", res.branch);
+  assert.ok(body.startsWith("<!-- claudevin:pr -->\n<!-- claudevin:tests=pass -->\n<!-- claudevin:tests-sha=" + pushed + " -->\n"), body.slice(0, 200));
+  assert.equal(parseTestsSha(body), pushed);
+  const f = deps({ config: makeConfig({ test_commands: [["node", "-e", "process.exit(1)"]] }) });
+  await runTask(makeTask(), f);
+  assert.doesNotMatch(f.github.calls.pulls[0].body, /tests-sha/);
 });
 
 test("failing tests still open a draft PR that says so", async () => {

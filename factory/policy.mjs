@@ -4,14 +4,21 @@
 // so a single failing gate is enough to block and the reasons are complete.
 import { checkPaths } from "../lib/guard.mjs";
 import { restrictedAreas } from "./scouts/ideas.mjs";
+import { TESTED_DEFAULTS, testedRungProblems } from "../lib/config.mjs";
 
 /** Identifier written into notes and ledger events so a decision can be traced to a policy version. */
 export const POLICY_ID = "auto_merge_low_risk/v1";
+/** Policy id of the medium-risk rung (autonomy "auto_merge_tested"). Written on every decision it makes, dry runs included. */
+export const TESTED_POLICY_ID = "auto_merge_tested/v1";
+/** Autonomy levels at which the harness acts on the low-risk rung (the tested level includes it). */
+export const LOW_RUNG_LEVELS = ["auto_merge_low_risk", "auto_merge_tested"];
 /** First line of every PR body the worker writes; the tests marker is only trusted next to it. */
 export const PR_BODY_MARKER = "<!-- claudevin:pr -->";
 export const TESTS_PASS_MARKER = "<!-- claudevin:tests=pass -->";
 export const TESTS_FAIL_MARKER = "<!-- claudevin:tests=fail -->";
 export const REVIEW_MARKER = "<!-- claudevin:review -->";
+/** Header marker the worker writes next to tests=pass: the full commit sha the tests ran on (the pushed head). */
+export const TESTS_SHA_PREFIX = "<!-- claudevin:tests-sha=";
 /** A PR touched more recently than this is not merged: CI may not have started on the new state. */
 export const SETTLE_MS = 10 * 60 * 1000;
 export const HOLD_LABELS = ["hold", "do-not-merge"];
@@ -115,6 +122,205 @@ export function classifyRisk({ files, repoCfg, expectedFileCount } = {}) {
   return { risk: "low", reasons: [`all ${list.length} file(s) are low-risk paths, ${lines} changed line(s)`] };
 }
 
+// ------------------------------------------------------------------ the tested rung: scope of the diff
+
+// Stems matched anywhere in the lowercased path with separators removed (so billing, in_app_purchase and
+// InAppPurchase all hit). Deliberately broad: a false positive costs one human merge, a miss costs a bad merge.
+const SENSITIVE_STEMS = [
+  // billing and money
+  "billing", "payment", "paywall", "subscription", "purchase", "checkout", "invoice", "stripe", "revenuecat", "pricing", "entitlement", "paypal",
+  // analytics, tracking, privacy, consent, legal
+  "analytics", "telemetry", "tracking", "posthog", "gaugemint", "mixpanel", "amplitude", "crashlytics", "sentry", "privacy", "consent", "gdpr", "ccpa", "coppa", "cookie", "termsof", "legal",
+  // store listing and release files
+  "fastlane", "appstore", "playstore", "storelisting", "storemetadata", "screenshots", "releasenotes", "release", "deploy", "androidmanifest", "infoplist", "entitlements", "pbxproj", "xcconfig", "xcodeproj", "permission",
+  // build, deploy and infra config
+  "dockerfile", "dockercompose", "flytoml", "wrangler", "vercel", "netlify", "procfile", "terraform", "kubernetes", "helm", "makefile", "gradle", "podfile", "codeowners", "dependabot", "renovate",
+  // generated and vendored code is never reviewed line by line
+  "nodemodules", "vendor",
+];
+// Short words that would over-match as substrings, matched as whole tokens (camelCase and punctuation split).
+const SENSITIVE_TOKENS = new Set(["tos", "iap", "pii", "ads", "adsense", "admob", "tf", "sdk", "dist"]);
+
+function pathTokens(p) {
+  return String(p)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/**
+ * Why a path may not be auto-merged on the tested rung. Superset of classifyRisk's high-risk detection (deny paths,
+ * CI, lockfiles, migrations, auth and secret-like names) plus dependency manifests, billing, analytics, privacy and
+ * consent, store listing and release files, permission and build config, dotfiles, generated or vendored code.
+ * @param {string} file
+ * @param {string[]} [denyPaths]
+ * @returns {string[]} reasons, empty when the path is not sensitive
+ */
+export function sensitivePathReasons(file, denyPaths = []) {
+  const p = norm(file);
+  const out = [];
+  if (!p || p.split("/").includes("..")) return [`unsafe or empty path: ${JSON.stringify(String(file))}`];
+  if (!checkPaths([p], denyPaths).ok) out.push("deny-listed path");
+  if (isCi(p)) out.push("CI or workflow file");
+  if (isLockfile(p)) out.push("lockfile");
+  if (isManifest(p)) out.push("dependency manifest");
+  if (isMigration(p)) out.push("migration");
+  if (isSecretLike(p)) out.push("auth or secret-like path");
+  const tokens = pathTokens(p);
+  if (tokens.some((t) => SECRET_TOKENS.has(t))) out.push("auth or secret-like path (camelCase name)");
+  const squashed = p.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const stem = SENSITIVE_STEMS.find((x) => squashed.includes(x));
+  if (stem) out.push(`sensitive area (${stem})`);
+  const tok = tokens.find((t) => SENSITIVE_TOKENS.has(t));
+  if (tok) out.push(`sensitive area (${tok})`);
+  if (p.split("/").some((seg) => seg.startsWith("."))) out.push("hidden config file or directory");
+  if (/\.min\.(js|css)$/i.test(p) || /\.(map|lock|pb|bin|jar|so|dylib|a|wasm)$/i.test(p)) out.push("generated or binary file");
+  return [...new Set(out)];
+}
+
+const TEST_DIRS = new Set(["test", "tests", "__tests__", "spec", "specs", "e2e", "__mocks__", "fixtures", "testdata", "testing"]);
+const DOC_EXT = /\.(md|mdx|rst|txt|adoc)$/i;
+
+/** @returns {'test_case'|'test_support'|'doc'|'source'} */
+export function fileKind(file) {
+  const p = norm(file);
+  const b = base(p);
+  if (/\.(test|spec)\.[^.]+$/i.test(b) || /_tests?\.[^.]+$/i.test(b) || /^test_[^/]+\.[^.]+$/i.test(b) || /[a-z0-9]Tests?\.(swift|kt|java|cs|scala)$/.test(b)) return "test_case";
+  const dirs = p.split("/").slice(0, -1).map((x) => x.toLowerCase());
+  if (dirs.some((d) => TEST_DIRS.has(d))) return "test_support";
+  if (DOC_EXT.test(b) || dirs[0] === "docs") return "doc";
+  return "source";
+}
+
+const CODE_EXT = new Set(["js", "mjs", "cjs", "jsx", "ts", "tsx", "py", "rb", "go", "rs", "java", "kt", "swift", "cs", "php", "scala", "sh"]);
+const GENERIC_STEMS = new Set(["index", "main", "utils", "util", "helpers", "helper", "common", "types", "constants", "config", "app", "init", "mod"]);
+const ASSERTION_RE = /\b(assert\w*|expect\w*|should|toBe\w*|toEqual|toThrow|toHaveBeen\w*|verify|XCTAssert\w*|require\.(equal|ok)|t\.(is|ok|equal|deepEqual|throws|true|false))\b\s*[.(]/;
+const DISABLE_RE = /(\b(it|test|describe|context)\.(skip|only|todo)\b|\bx(it|describe|test)\s*\(|\bfit\s*\(|\bfdescribe\s*\(|@(Ignore|Disabled)\b|pytest\.mark\.(skip|xfail)|\bt\.skip\b|\bskipTest\b|\bunittest\.skip)/;
+
+function stemOf(file) {
+  return base(norm(file)).replace(/\.[^.]*$/, "");
+}
+function extOf(file) {
+  const m = /\.([^./]+)$/.exec(base(norm(file)));
+  return m ? m[1].toLowerCase() : "";
+}
+
+/**
+ * Whether `tree` holds a test case file for this source file: same directory, a test directory next to it, or (for
+ * non-generic names only) a top-level test directory. With `loose` any directory counts for a non-generic name (used
+ * for the test files inside the PR itself). A name match is a hint, not coverage: see docs/AUTONOMY.md.
+ * @param {string} file
+ * @param {string[]} tree paths to look in
+ * @param {{loose?:boolean}} [opts]
+ */
+export function hasCounterpartTest(file, tree, { loose = false } = {}) {
+  const p = norm(file);
+  if (!CODE_EXT.has(extOf(p))) return false;
+  const stem = stemOf(p).toLowerCase();
+  if (!stem) return false;
+  const dir = p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+  const pre = dir ? dir + "/" : "";
+  const names = new Set([`${stem}.test`, `${stem}.spec`, `${stem}_test`, `${stem}_tests`, `test_${stem}`, `${stem}test`, `${stem}tests`]);
+  for (const t of tree) {
+    const q = norm(t);
+    if (fileKind(q) !== "test_case") continue;
+    if (!names.has(base(q).toLowerCase().replace(/\.[^.]*$/, ""))) continue;
+    if (loose && !GENERIC_STEMS.has(stem)) return true;
+    const qdir = q.includes("/") ? q.slice(0, q.lastIndexOf("/")) : "";
+    const segs = qdir ? qdir.split("/") : [];
+    const last = (segs.at(-1) || "").toLowerCase();
+    if (qdir === dir) return true;
+    if (TEST_DIRS.has(last) && qdir === pre + last) return true;
+    if (!GENERIC_STEMS.has(stem) && segs.length && TEST_DIRS.has(segs[0].toLowerCase())) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure: is this change set small, clean and evidenced enough for the tested rung? Fails closed on an unknown
+ * or incomplete file list. Every failing check adds a code and a reason.
+ * @param {{files:object[], repoCfg:object, expectedFileCount?:number, tree?:string[]|null}} input `tree` is the repo
+ *   file list at the head sha, only used when release.tested.counterpart_coverage is on (null = unknown)
+ * @returns {{ok:boolean, codes:string[], reasons:string[], stats:object}}
+ */
+export function assessTestedScope({ files, repoCfg, expectedFileCount, tree = null } = {}) {
+  const codes = [];
+  const reasons = [];
+  const add = (c, r) => {
+    if (!codes.includes(c)) codes.push(c);
+    reasons.push(r);
+  };
+  const t = { ...TESTED_DEFAULTS, ...(repoCfg?.release?.tested || {}) };
+  const deny = repoCfg?.deny_paths || [];
+  const list = Array.isArray(files) ? files : [];
+  const stats = { files: list.length, lines: 0, source_files: 0, source_lines: 0, test_added: 0, test_deleted: 0, assertion_lines: 0, via: null };
+  if (!list.length) add("no_files", "no changed files reported");
+  if (!Number.isInteger(expectedFileCount) || expectedFileCount < list.length) add("file_list_incomplete", "the PR's file count is unknown or does not match the list");
+  else if (expectedFileCount > list.length) add("file_list_incomplete", `file list incomplete (${list.length} of ${expectedFileCount})`);
+  const sourceFiles = [];
+  let testRemoved = 0;
+  let disabled = 0;
+  for (const f of list) {
+    const names = [f?.filename, f?.previous_filename].filter(Boolean).map(norm);
+    const adds = f?.additions;
+    const dels = f?.deletions;
+    if (!names.length) {
+      add("file_list_incomplete", "a file entry has no name");
+      continue;
+    }
+    if (!Number.isInteger(adds) || !Number.isInteger(dels) || adds < 0 || dels < 0) {
+      add("file_list_incomplete", `no line counts for ${names[0]}`);
+      continue;
+    }
+    stats.lines += adds + dels;
+    for (const n of names) {
+      const why = sensitivePathReasons(n, deny);
+      if (why.length) add("sensitive_path", `${n}: ${why.join(", ")}`);
+    }
+    // A rename counts as the stricter of its two names: source beats test beats doc.
+    const kinds = names.map(fileKind);
+    const kind = kinds.includes("source") ? "source" : kinds.includes("test_support") ? "test_support" : kinds.includes("test_case") ? "test_case" : "doc";
+    if (kind === "source") {
+      stats.source_files += 1;
+      stats.source_lines += adds + dels;
+      sourceFiles.push(names[0]);
+    } else if (kind === "test_case") {
+      if (f.status === "removed") testRemoved += 1;
+      stats.test_added += adds;
+      stats.test_deleted += dels;
+      for (const line of String(f.patch || "").split("\n")) {
+        if (!line.startsWith("+") || line.startsWith("+++")) continue;
+        if (ASSERTION_RE.test(line)) stats.assertion_lines += 1;
+        if (DISABLE_RE.test(line)) disabled += 1;
+      }
+    }
+  }
+  if (stats.lines > t.max_changed_lines) add("diff_too_large", `${stats.lines} changed lines exceeds the tested-rung cap (${t.max_changed_lines})`);
+  if (list.length > t.max_files) add("too_many_files", `${list.length} files exceeds the tested-rung cap (${t.max_files})`);
+  if (!stats.source_files) add("no_source_change", "no source file changed, so there is nothing for the tested rung to judge");
+  if (testRemoved) add("tests_weakened", `${testRemoved} test file(s) deleted`);
+  if (stats.test_deleted > stats.test_added) add("tests_weakened", `test files lose more lines (${stats.test_deleted}) than they gain (${stats.test_added})`);
+  if (disabled) add("tests_disabled", `${disabled} added line(s) skip, disable or focus tests`);
+
+  // Test evidence: (A) the diff itself carries real tests, or (B, opt-in) every changed source file has a counterpart test file.
+  if (stats.source_files) {
+    const diffTests = list.filter((f) => fileKind(f?.filename || "") === "test_case" && f.status !== "removed" && f.additions > 0).map((f) => norm(f.filename));
+    const uncovered = sourceFiles.filter((n) => !hasCounterpartTest(n, diffTests, { loose: true }));
+    const enough = stats.test_added >= 3 && stats.assertion_lines >= 1 && stats.test_added * 4 >= stats.source_lines;
+    if (enough && !uncovered.length) stats.via = "test_changes";
+    else if (t.counterpart_coverage && Array.isArray(tree) && sourceFiles.every((n) => hasCounterpartTest(n, tree))) stats.via = "counterpart";
+    if (!stats.via) {
+      let why = `the diff does not carry tests for the source change: needs, for every changed source file, a changed test file of the same name, and at least 3 added test lines, one assertion and test additions of at least a quarter of the ${stats.source_lines} changed source lines (saw ${stats.test_added} added test lines, ${stats.assertion_lines} assertion lines`;
+      why += uncovered.length ? `, no matching test change for ${uncovered.slice(0, 3).join(", ")})` : ")";
+      if (t.counterpart_coverage) why += Array.isArray(tree) ? "; and not every changed source file has a counterpart test file in the repo" : "; and the repo file list is unknown";
+      add("diff_without_tests", why);
+    }
+  }
+  return { ok: codes.length === 0, codes, reasons, stats };
+}
+
 /**
  * Read the worker's test marker from the PR body. Only trusted in the header (before the first
  * "## " heading and after the PR marker line) because the model's summary comes after that and
@@ -130,6 +336,21 @@ export function parseTestsMarker(body) {
   if (header.includes(TESTS_FAIL_MARKER)) return false;
   if (header.includes(TESTS_PASS_MARKER)) return true;
   return null;
+}
+
+/**
+ * The commit the worker's tests ran on, from the same trusted header as the tests marker.
+ * @param {string} body
+ * @returns {string|null} lowercase 40 character sha, or null (no marker, or malformed)
+ */
+export function parseTestsSha(body) {
+  const text = String(body || "").replace(/\r\n?/g, "\n");
+  if (!text.startsWith(PR_BODY_MARKER)) return null;
+  const cut = text.search(/\n##\s/);
+  const header = cut === -1 ? text : text.slice(0, cut);
+  const all = [...header.matchAll(/<!--\s*claudevin:tests-sha=([0-9a-fA-F]{40})\s*-->/g)].map((m) => m[1].toLowerCase());
+  // Two different shas in one header is tampering or a bug: trust neither.
+  return all.length && all.every((x) => x === all[0]) ? all[0] : null;
 }
 
 /**
@@ -243,6 +464,26 @@ const HEX = /^[0-9a-f]{7,64}$/i;
  * @returns {{ok:boolean, reasons:string[], codes:string[]}}
  */
 export function mayAutoMerge(input = {}) {
+  return evaluate(input, "low");
+}
+
+/**
+ * The medium-risk rung (autonomy "auto_merge_tested"). Same pure shape as mayAutoMerge, but it accepts only
+ * `medium` risk and asks for much more: see docs/AUTONOMY.md "The tested rung". Extra input:
+ * @param {object} input everything mayAutoMerge takes, plus:
+ * @param {string|null} input.testedSha commit sha the worker's tests ran on (parseTestsSha)
+ * @param {boolean|null} input.ciPresent whether the repo has CI workflows (only read when `checks` is empty)
+ * @param {{ok:boolean, codes:string[], reasons:string[]}} input.scope result of assessTestedScope()
+ * @param {{category:string|null}} input.change result of classifyChange()
+ * @param {number} input.mediumMergesToday auto-merged medium PRs in this repo in the last 24 hours
+ * @returns {{ok:boolean, reasons:string[], codes:string[]}}
+ */
+export function mayAutoMergeTested(input = {}) {
+  return evaluate(input, "tested");
+}
+
+function evaluate(input, rung) {
+  const tested = rung === "tested";
   const codes = [];
   const reasons = [];
   const block = (code, why) => {
@@ -254,7 +495,11 @@ export function mayAutoMerge(input = {}) {
     const nowMs = input.now === undefined ? NaN : input.now instanceof Date ? input.now.getTime() : new Date(input.now).getTime();
     const rel = repoCfg?.release || {};
 
-    if (repoCfg?.autonomy !== "auto_merge_low_risk") block("autonomy_draft_only", `autonomy is ${JSON.stringify(repoCfg?.autonomy ?? null)}, not "auto_merge_low_risk"`);
+    if (tested) {
+      if (repoCfg?.autonomy !== "auto_merge_tested") block("autonomy_not_tested", `autonomy is ${JSON.stringify(repoCfg?.autonomy ?? null)}, not "auto_merge_tested"`);
+    } else if (!LOW_RUNG_LEVELS.includes(repoCfg?.autonomy)) {
+      block("autonomy_draft_only", `autonomy is ${JSON.stringify(repoCfg?.autonomy ?? null)}, not "auto_merge_low_risk"`);
+    }
     if (breaker) block("breaker_tripped", "the circuit breaker is tripped for this repo (a human must delete <state>/factory/breaker.json)");
     if (!pr || typeof pr !== "object") {
       block("no_pr", "no pull request data");
@@ -281,13 +526,23 @@ export function mayAutoMerge(input = {}) {
     const labels = (pr.labels || []).map((l) => String(typeof l === "string" ? l : l?.name || "").toLowerCase());
     if (labels.some((l) => HOLD_LABELS.includes(l))) block("hold_label", "the PR carries a hold label");
     if (changesRequested) block("changes_requested", "a reviewer requested changes");
-    if (pr.mergeable === false) block("not_mergeable", "GitHub reports merge conflicts");
+    if (tested ? pr.mergeable !== true : pr.mergeable === false) block("not_mergeable", tested ? "GitHub does not report the PR as cleanly mergeable (conflicts or not computed yet)" : "GitHub reports merge conflicts");
 
-    if (risk?.risk !== "low") block("risk_not_low", `risk is ${risk?.risk ?? "unknown"}, only low risk may auto-merge`);
+    if (tested) {
+      if (risk?.risk !== "medium") block("risk_not_medium", `risk is ${risk?.risk ?? "unknown"}; this rung only handles medium risk (low goes through the low-risk rung, high never auto-merges)`);
+    } else if (risk?.risk !== "low") {
+      block("risk_not_low", `risk is ${risk?.risk ?? "unknown"}, only low risk may auto-merge`);
+    }
 
     const updated = Date.parse(pr.updated_at || "");
     if (Number.isNaN(nowMs) || Number.isNaN(updated)) block("clock_unknown", "cannot tell how recently the PR changed");
     else if (nowMs - updated < SETTLE_MS) block("recently_updated", "the PR changed in the last 10 minutes; waiting for CI to settle");
+    if (tested) {
+      const maxAgeDays = Number.isInteger(rel.tested?.max_age_days) && rel.tested.max_age_days > 0 ? Math.min(rel.tested.max_age_days, TESTED_DEFAULTS.max_age_days) : TESTED_DEFAULTS.max_age_days;
+      const created = Date.parse(pr.created_at || "");
+      if (Number.isNaN(nowMs) || Number.isNaN(created)) block("age_unknown", "cannot tell how old the PR is");
+      else if (nowMs - created > maxAgeDays * 24 * 3600 * 1000) block("pr_too_old", `the PR is older than ${maxAgeDays} days; the base branch has likely moved on, so it needs a fresh run`);
+    }
 
     // Review gates.
     if (!review) {
@@ -296,18 +551,23 @@ export function mayAutoMerge(input = {}) {
       if (!(repoCfg?.allowed_actors || []).includes(review.author)) block("review_author_not_allowed", "the review was not written by an allowed actor");
       const known = [review.head_sha, review.commit_id].filter(Boolean).map((s) => String(s).toLowerCase());
       if (!known.length || known.some((s) => s !== sha.toLowerCase())) block("stale_review", "the review is for a different head sha than the PR head");
-      if (rel.require_reviewer_clean !== false) {
+      // The tested rung never relaxes the findings gates, whatever require_reviewer_clean says.
+      if (tested || rel.require_reviewer_clean !== false) {
         if (review.model_ok !== true) block("review_incomplete", "the review did not include a model review (it was skipped)");
-        if ((review.blockers || 0) > 0) block("blocker_finding", `the review has ${review.blockers} blocker finding(s)`);
-        if ((review.majors || 0) > 0) block("major_finding", `the review has ${review.majors} major finding(s)`);
-        if (review.deterministic_ok === false) block("review_checks_failed", "a deterministic review check failed");
+        // The tested rung also treats a missing or non-numeric count as a finding.
+        const bad = (n) => (tested ? !Number.isInteger(n) || n > 0 : (n || 0) > 0);
+        if (bad(review.blockers)) block("blocker_finding", `the review has ${review.blockers} blocker finding(s)`);
+        if (bad(review.majors)) block("major_finding", `the review has ${review.majors} major finding(s)`);
+        if (tested ? review.deterministic_ok !== true : review.deterministic_ok === false) block("review_checks_failed", "a deterministic review check failed");
         if (review.tests_ok === false) block("tests_failed", "the review states the tests are failing");
       }
     }
 
     // CI and test evidence.
     if (testsPassed === false) block("tests_marker_failed", "the worker recorded failing tests");
-    if (!Array.isArray(checks)) {
+    if (tested) {
+      testedEvidence(input, sha, block);
+    } else if (!Array.isArray(checks)) {
       block("checks_unavailable", "check results could not be read");
     } else if (checks.length === 0) {
       if (testsPassed !== true) block("no_tests_evidence", "the repo has no checks on this sha and the worker test marker is missing");
@@ -317,10 +577,47 @@ export function mayAutoMerge(input = {}) {
       if (failing.length) block("checks_failing", `failing check(s): ${failing.map((c) => c.name).slice(0, 5).join(", ")}`);
       if (pending.length) block("checks_pending", `pending check(s): ${pending.map((c) => c.name).slice(0, 5).join(", ")}`);
     }
+    if (tested) testedExtras(input, block);
   } catch (err) {
     block("policy_error", `policy evaluation failed: ${String(err?.message || err).slice(0, 120)}`);
   }
   return { ok: codes.length === 0, reasons, codes };
+}
+
+/** Hard evidence the tests ran on THIS head and CI (if any) agrees. Anything unknown blocks. */
+function testedEvidence({ checks, testsPassed, testedSha, ciPresent }, sha, block) {
+  if (testsPassed !== true && testsPassed !== false) block("tests_marker_missing", "the PR body has no readable worker marker <!-- claudevin:tests=pass --> in its header");
+  if (!HEX.test(String(testedSha || "")) || String(testedSha).toLowerCase() !== sha.toLowerCase()) {
+    block("tests_not_on_head", "the worker's tests did not run on this head sha (no <!-- claudevin:tests-sha=... --> marker for it, so a later push is untested)");
+  }
+  if (!Array.isArray(checks)) {
+    block("checks_unavailable", "check results could not be read");
+  } else if (checks.length === 0) {
+    if (ciPresent !== false) block("ci_not_reported", ciPresent === true ? "the repo has CI workflows but no check ran on this sha" : "could not tell whether the repo has CI, and no check ran on this sha");
+  } else {
+    const failing = checks.filter((c) => c.state === "failure" || !(PASSING.has(c.state) || c.state === "pending"));
+    const pending = checks.filter((c) => c.state === "pending");
+    const other = checks.filter((c) => c.state !== "success" && !failing.includes(c) && !pending.includes(c));
+    if (failing.length) block("checks_failing", `failing check(s): ${failing.map((c) => c.name).slice(0, 5).join(", ")}`);
+    if (pending.length) block("checks_pending", `pending check(s): ${pending.map((c) => c.name).slice(0, 5).join(", ")}`);
+    if (other.length) block("checks_not_success", `check(s) that did not report success (skipped or neutral): ${other.map((c) => c.name).slice(0, 5).join(", ")}`);
+  }
+}
+
+/** Gates only the tested rung has: config fit, scope, owner-category, and the one-per-day cap. */
+function testedExtras({ repoCfg, scope, change, mediumMergesToday }, block) {
+  for (const p of testedRungProblems(repoCfg)) {
+    block(p.startsWith("test_commands") ? "no_test_commands" : p.startsWith("release.revert") ? "revert_disabled" : "post_merge_check_missing", p);
+  }
+  if (!scope || typeof scope !== "object" || !Array.isArray(scope.codes)) {
+    block("scope_unknown", "the diff scope was not assessed");
+  } else {
+    scope.codes.forEach((c, i) => block(c, scope.reasons?.[i] || c));
+  }
+  if (!change || typeof change !== "object" || !("category" in change)) block("change_unclassified", "the change category was not determined");
+  else if (change.category) block("owner_category", `the change is a ${change.category} and always needs a human`);
+  if (!Number.isInteger(mediumMergesToday) || mediumMergesToday < 0) block("daily_cap_unknown", "could not count today's medium merges");
+  else if (mediumMergesToday >= 1) block("daily_cap_reached", "a medium-risk PR was already auto-merged in this repo in the last 24 hours (limit 1 a day)");
 }
 
 /** Codes that only mean "not yet": the answer may change without anyone editing anything. */

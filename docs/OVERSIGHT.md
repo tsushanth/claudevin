@@ -3,7 +3,7 @@
 Oversight decides **when a human must say yes before the factory acts, and how the human is kept informed**.
 It is a separate setting from autonomy:
 
-- `autonomy` (per repo: `draft_only` | `auto_merge_low_risk`, see [AUTONOMY.md](AUTONOMY.md)) decides what the
+- `autonomy` (per repo: `draft_only` | `auto_merge_low_risk` | `auto_merge_tested`, see [AUTONOMY.md](AUTONOMY.md)) decides what the
   release policy is *allowed* to do.
 - `oversight` decides whether a person must approve each of those actions first, and how they hear about them.
 

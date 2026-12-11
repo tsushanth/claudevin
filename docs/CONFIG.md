@@ -60,6 +60,8 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | `objective` | none | Optional stated goal with a metric command, horizon and benchmark. See [OBJECTIVES.md](OBJECTIVES.md). Keys: `goal`, `statement`, `metric` (`name`, `command`, `path`, `direction`, `baseline`, `target`, `noise_floor`), `benchmark` (`name`, `store_url`, `urls`, `snapshot_command`), `horizon_days` (28), `max_active_experiments` (2), `categories`. Unknown keys are rejected. |
 | `self_improve` | `{enabled:false, scopes:["priorities","prompts"], retro_every_days:7}` | Weekly self-improvement proposals. Prompt changes need human approval. `guardrails` is rejected as a scope: the factory can never apply changes to its own guardrails. See [OBJECTIVES.md](OBJECTIVES.md). |
 | `release.store_release` | false | The `release.deploy_command` ships to an app store; oversight gates it as `release` instead of `deploy`. |
+| `autonomy` | `draft_only` | `draft_only`, `auto_merge_low_risk` or `auto_merge_tested`. Anything else is a config error. See [AUTONOMY.md](AUTONOMY.md). `auto_merge_tested` is refused at load time unless `test_commands` is non-empty, `release.post_merge_check` contains every `test_commands` entry, and `release.revert_on_failure` is true. |
+| `release.tested` | `{max_changed_lines: 120, max_files: 5, max_age_days: 7, counterpart_coverage: false}` | Knobs of the medium-risk rung (only read at `auto_merge_tested`, and used for the dry run). `max_changed_lines` 1 to 400, `max_files` 1 to 20, `max_age_days` 1 to 7, `counterpart_coverage` opts in to name-based test coverage. They can only tighten the rung; unknown keys are rejected. |
 
 ## Fan-out
 

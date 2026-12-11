@@ -83,7 +83,7 @@ The factory never edits `config/repos.json`, its own guardrails, allowlists, den
 
 | Event | Fields (besides `ts`, `repo`) |
 | --- | --- |
-| `release_decision` | `pr_number, head_sha, decision` (`would_merge`, `blocked`, `mark_ready`, `merge`, `aborted_head_changed`, `awaiting_approval`, `approval_denied`, `approval_expired`), `mode, risk, policy, codes[], reasons[]` |
+| `release_decision` | `pr_number, head_sha, decision` (`would_merge`, `blocked`, `mark_ready`, `merge`, `aborted_head_changed`, `awaiting_approval`, `approval_denied`, `approval_expired`), `mode, risk, policy` (`auto_merge_low_risk/v1`, or `auto_merge_tested/v1` for the medium-risk rung, whose dry-run decisions are written while the repo is still on a lower level), `codes[], reasons[]`, `scope` (tested rung only) |
 | `release_note` | `pr_number, head_sha` (one note posted per head sha) |
 | `auto_merged` | `pr_number, head_sha, merge_sha, method, policy` |
 | `pr_merged` | the router's fields plus `merge_sha, auto: true` (dashboards count a PR once) |
