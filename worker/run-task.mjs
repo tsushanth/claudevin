@@ -161,6 +161,9 @@ function buildPrBody({ task, run, stat, tests, device = { status: "none" }, d })
   lines.push(`Draft pull request opened by claudevin for task \`${task.id}\`.`);
   if (task.source?.url) lines.push(`Source: ${task.source.url}`);
   else if (task.source?.number) lines.push(`Source: #${task.source.number}`);
+  // A closing keyword makes GitHub close the source issue when this PR merges. Without it the issue stays open
+  // forever and keeps counting against the factory's open-issue cap, which stops all new scouting.
+  if (task.source?.type === "issue" && Number.isInteger(task.source.number)) lines.push(`Closes #${task.source.number}`);
   lines.push("", "## Agent summary (written by the model, not verified)", "", clip(run.text, 1500) || "(no summary from the model)");
   const denied = Array.isArray(run.raw?.permission_denials) ? run.raw.permission_denials : [];
   if (denied.length) {
