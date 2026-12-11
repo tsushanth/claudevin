@@ -223,6 +223,20 @@ test("quota text pauses new runs and requeues the task", async () => {
   assert.deepEqual(remoteBranches(), ["main"]);
 });
 
+test("a PR from an issue carries a closing keyword so merging closes the issue", async () => {
+  const d = deps();
+  const res = await runTask(makeTask(), d);
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  assert.match(d.github.calls.pulls[0].body, /^Closes #12$/m);
+});
+
+test("a PR from a comment or a review does not claim to close anything", async () => {
+  const d = deps();
+  const res = await runTask(makeTask({ source: { type: "comment", number: 12, url: `https://github.com/${REPO}/issues/12#c1`, actor: "owner" } }), d);
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  assert.doesNotMatch(d.github.calls.pulls[0].body, /Closes #/);
+});
+
 test("failing tests still open a draft PR that says so", async () => {
   const d = deps({ config: makeConfig({ test_commands: [["node", "-e", "console.log('boom'); process.exit(1)"]] }) });
   const res = await runTask(makeTask(), d);
