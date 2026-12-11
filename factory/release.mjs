@@ -5,8 +5,9 @@
 // would have done. Merging, marking ready and deploying happen only when ALL of these hold:
 //   - no kill switch (<state>/factory/PAUSE file, quota pause)
 //   - the circuit breaker (<state>/factory/breaker.json) is not tripped for the repo
-//   - repo autonomy is "auto_merge_low_risk"
-//   - factory/policy.mjs mayAutoMerge() passes every gate for the CURRENT head sha
+//   - repo autonomy is "auto_merge_low_risk" (or "auto_merge_tested", which adds a stricter rung for medium risk)
+//   - factory/policy.mjs mayAutoMerge() (or mayAutoMergeTested() for a medium-risk PR) passes every gate for the
+//     CURRENT head sha
 // and the merge call carries that sha, so GitHub itself refuses if the head moved.
 //
 // This module never edits config/repos.json and never pushes to the default branch.
@@ -20,11 +21,16 @@ import * as ledgerLib from "../lib/ledger.mjs";
 import * as guardLib from "../lib/guard.mjs";
 import {
   POLICY_ID,
+  TESTED_POLICY_ID,
+  LOW_RUNG_LEVELS,
   TRANSIENT_CODES,
   classifyRisk,
   mayAutoMerge,
+  mayAutoMergeTested,
+  assessTestedScope,
   normalizeChecks,
   parseTestsMarker,
+  parseTestsSha,
   pickHarnessReview,
   hasChangesRequested,
   classifyChange,
@@ -36,7 +42,11 @@ export const NOTE_MARKER = "<!-- claudevin:note -->";
 export const CHECK_TIMEOUT_MS = 15 * 60 * 1000;
 export const DEPLOY_TIMEOUT_MS = 30 * 60 * 1000;
 export const BREAKER_THRESHOLD = 2;
+/** The medium-risk rung is stricter: ONE bad medium merge in the window trips the breaker. */
+export const TESTED_BREAKER_THRESHOLD = 1;
 export const BREAKER_WINDOW_MS = 7 * 24 * 3600 * 1000;
+/** At most one medium-risk auto-merge per repo in this window. */
+export const TESTED_MERGE_WINDOW_MS = 24 * 3600 * 1000;
 const MAX_PRS_PER_REPO = 20;
 const DECISION_MEMORY_MS = 14 * 24 * 3600 * 1000;
 const HEX40 = /^[0-9a-f]{40}$/i;
@@ -224,23 +234,27 @@ export function breakerTrippedFor(repo) {
 /**
  * Pure: should the breaker trip? Counts distinct auto-merged PRs merged inside the window (the last 7
  * days, and after the last trip, so a re-armed breaker needs fresh failures) that later failed their
- * post-merge check or were reverted.
+ * post-merge check or were reverted. Two such PRs trip it; ONE bad medium-risk merge (policy
+ * auto_merge_tested) is enough, and it also counts toward the two.
  * @param {{events:object[], repo:string, now:Date|number}} input
- * @returns {{trip:boolean, bad:number[]}}
+ * @returns {{trip:boolean, bad:number[], bad_tested:number[]}}
  */
 export function evaluateBreaker({ events, repo, now }) {
   const nowMs = toDate(now).getTime();
   const mine = (events || []).filter((e) => e.repo === repo);
   const lastTrip = Math.max(0, ...mine.filter((e) => e.type === "breaker_tripped").map((e) => Date.parse(e.ts) || 0));
   const start = Math.max(nowMs - BREAKER_WINDOW_MS, lastTrip);
-  const merged = new Set(mine.filter((e) => e.type === "auto_merged" && (Date.parse(e.ts) || 0) >= start).map((e) => e.pr_number));
+  const mergedEvents = mine.filter((e) => e.type === "auto_merged" && (Date.parse(e.ts) || 0) >= start);
+  const merged = new Set(mergedEvents.map((e) => e.pr_number));
+  const mediumPrs = new Set(mergedEvents.filter((e) => e.policy === TESTED_POLICY_ID).map((e) => e.pr_number));
   const bad = new Set();
   for (const e of mine) {
     if (!merged.has(e.pr_number)) continue;
     if (e.type === "post_merge_check" && e.ok === false) bad.add(e.pr_number);
     else if (e.type === "revert_opened" || e.type === "pr_reverted") bad.add(e.pr_number);
   }
-  return { trip: bad.size >= BREAKER_THRESHOLD, bad: [...bad] };
+  const badTested = [...bad].filter((n) => mediumPrs.has(n));
+  return { trip: bad.size >= BREAKER_THRESHOLD || badTested.length >= TESTED_BREAKER_THRESHOLD, bad: [...bad], bad_tested: badTested };
 }
 
 /**
@@ -253,7 +267,7 @@ export async function checkBreaker(repo, d) {
   if (breakerTrippedFor(repo)) return true;
   const since = new Date(d.nowDate().getTime() - BREAKER_WINDOW_MS - 24 * 3600 * 1000);
   const events = d.ledger.readEvents({ since, repo });
-  const { trip, bad } = evaluateBreaker({ events, repo, now: d.nowDate() });
+  const { trip, bad, bad_tested } = evaluateBreaker({ events, repo, now: d.nowDate() });
   if (!trip) return false;
   let existing = { version: 1, repos: {} };
   try {
@@ -265,7 +279,9 @@ export async function checkBreaker(repo, d) {
   existing.repos[repo] = {
     tripped_at: d.nowDate().toISOString(),
     prs: bad,
-    reason: `${bad.length} auto-merged PRs were reverted or failed their post-merge check in 7 days`,
+    reason: bad_tested.length
+      ? `a medium-risk auto-merged PR (${bad_tested.map((n) => `#${n}`).join(", ")}) was reverted or failed its post-merge check in 7 days`
+      : `${bad.length} auto-merged PRs were reverted or failed their post-merge check in 7 days`,
   };
   writeJsonAtomic(breakerFile(), existing);
   d.ledger.appendEvent({ type: "breaker_tripped", repo, prs: bad });
@@ -306,7 +322,7 @@ async function mergePull(repo, number, { sha, method }, d) {
 
 // ------------------------------------------------------------------ notes
 
-function buildNote({ sha, verdict, risk, wouldMerge, breaker, approval }) {
+function buildNote({ sha, verdict, risk, wouldMerge, breaker, approval, testedWould }) {
   const lines = [NOTE_MARKER, `<!-- claudevin:release sha=${sha} -->`];
   lines.push(`Release policy check for ${sha.slice(0, 10)} (policy ${POLICY_ID}). Autonomy is draft_only${breaker ? " (the circuit breaker is tripped)" : ""}, so nothing was merged, marked ready or deployed.`);
   lines.push("");
@@ -321,6 +337,7 @@ function buildNote({ sha, verdict, risk, wouldMerge, breaker, approval }) {
       ? `Oversight: merging this would also need a human's /approve first (${cleanText(approval.why, 160)}).`
       : `Oversight: merging this would not need a separate approval (${cleanText(approval.why, 160)}).`);
   }
+  if (testedWould) lines.push("", `Under the stricter medium-risk policy (${TESTED_POLICY_ID}, autonomy auto_merge_tested) it would also be auto-merged: tests passed on this exact commit, the diff carries its own tests, and it is small and touches no sensitive path.`);
   lines.push("", "A human decides whether to merge this pull request.");
   return lines.join("\n");
 }
@@ -478,7 +495,7 @@ async function retryPendingDeploys(repo, repoCfg, d, actions) {
   }
 }
 
-async function postMerge(repo, repoCfg, pr, mergeSha, d, actions) {
+async function postMerge(repo, repoCfg, pr, mergeSha, d, actions, policy = POLICY_ID) {
   const check = await runPostMergeChecks(repo, repoCfg, pr.number, mergeSha, d);
   try {
     if (check.ok === false) {
@@ -494,7 +511,10 @@ async function postMerge(repo, repoCfg, pr, mergeSha, d, actions) {
           await notify(d, `could not open a revert for ${repo} #${pr.number}: a human must look at the default branch.`);
         }
       }
-    } else if (check.ok === true && repoCfg.release.deploy_command && repoCfg.autonomy === "auto_merge_low_risk" && !breakerTrippedFor(repo)) {
+    } else if (check.ok === true && policy === TESTED_POLICY_ID && repoCfg.release.deploy_command) {
+      // The harness never deploys a medium-risk merge: a human ships it (docs/AUTONOMY.md).
+      actions.push({ repo, pr_number: pr.number, action: "deploy_not_for_medium_risk" });
+    } else if (check.ok === true && repoCfg.release.deploy_command && LOW_RUNG_LEVELS.includes(repoCfg.autonomy) && !breakerTrippedFor(repo)) {
       const ask = await askDeploy(repo, repoCfg, pr.number, mergeSha, d);
       if (ask.decision === "proceed") {
         const done = await runDeploy(repo, repoCfg, pr.number, mergeSha, check.wt, d);
@@ -573,7 +593,7 @@ export async function releaseTick(deps = {}) {
     const memory = new Set(
       d.ledger
         .readEvents({ type: "release_decision", since: new Date(d.nowDate().getTime() - DECISION_MEMORY_MS) })
-        .map((e) => `${e.repo}#${e.pr_number}@${e.head_sha}|${e.decision}|${(e.codes || []).join(",")}`),
+        .map((e) => `${e.repo}#${e.pr_number}@${e.head_sha}|${e.policy ?? POLICY_ID}|${e.decision}|${(e.codes || []).join(",")}`),
     );
 
     for (const repo of Object.keys(d.config.repos || {})) {
@@ -599,7 +619,7 @@ async function releaseRepo(repo, repoCfg, d, { actions, memory, logError }) {
     logError("detect_reverts", repo, err);
   }
   let breaker = await checkBreaker(repo, d);
-  if (!breaker && repoCfg.autonomy === "auto_merge_low_risk" && repoCfg.release.deploy_command) {
+  if (!breaker && LOW_RUNG_LEVELS.includes(repoCfg.autonomy) && repoCfg.release.deploy_command) {
     try {
       await retryPendingDeploys(repo, repoCfg, d, actions);
     } catch (err) {
@@ -627,6 +647,63 @@ async function releaseRepo(repo, repoCfg, d, { actions, memory, logError }) {
   }
 }
 
+/** Whether the repo has CI workflows at `ref`: true, false (404) or null (could not tell). Read only when no check ran. */
+async function repoHasWorkflows(repo, ref, d) {
+  try {
+    const out = await d.github.ghJson(["api", "-X", "GET", `repos/${repo}/contents/.github/workflows?ref=${ref}`], d.ghDeps);
+    return Array.isArray(out) ? out.length > 0 : null;
+  } catch (err) {
+    return /404|not found/i.test(String(err?.message || err)) ? false : null;
+  }
+}
+
+/** Every file path in the repo at `ref`, or null when GitHub truncated the list or the call failed. */
+async function repoTree(repo, ref, d) {
+  try {
+    const out = await d.github.ghJson(["api", "-X", "GET", `repos/${repo}/git/trees/${ref}?recursive=1`], d.ghDeps);
+    if (!out || out.truncated || !Array.isArray(out.tree)) return null;
+    return out.tree.filter((t) => t?.type === "blob" && typeof t.path === "string").map((t) => t.path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Evaluate the medium-risk rung for a PR (always run for medium risk: in draft_only it is the dry run). Reads from
+ * GitHub only what the verdict still needs, and only after the cheap gates had their say.
+ */
+async function evaluateTested({ repo, repoCfg, cfg, pr, sha, files, review, checks, reviews, risk, change, breaker, active, d }) {
+  const testsPassed = parseTestsMarker(pr.body);
+  const events = d.ledger.readEvents({ since: new Date(d.nowDate().getTime() - TESTED_MERGE_WINDOW_MS), repo, type: "auto_merged" });
+  const mediumMergesToday = events.filter((e) => e.policy === TESTED_POLICY_ID).length;
+  const assess = (tree) => assessTestedScope({ files, repoCfg, expectedFileCount: pr.changed_files, tree });
+  let scope = assess(null);
+  // The repo file list (one call) is only read when name-based coverage is on and the diff has no tests of its own.
+  if (repoCfg.release.tested.counterpart_coverage && scope.codes.includes("diff_without_tests") && scope.codes.every((c) => c === "diff_without_tests")) scope = assess(await repoTree(repo, sha, d));
+  const judge = (ciPresent) =>
+    mayAutoMergeTested({
+      pr,
+      review,
+      checks,
+      testsPassed,
+      testedSha: parseTestsSha(pr.body),
+      ciPresent,
+      scope,
+      change,
+      mediumMergesToday,
+      // Dry run: judge the PR as if the repo were enabled and the breaker were not tripped; the real state is in `mode`.
+      repoCfg: active ? cfg : { ...repoCfg, autonomy: "auto_merge_tested" },
+      risk,
+      breaker: active ? breaker : false,
+      changesRequested: hasChangesRequested(reviews),
+      now: d.nowDate(),
+    });
+  let verdict = judge(null);
+  // The workflow lookup only matters when it is the one thing standing in the way: spare the shared API budget otherwise.
+  if (verdict.codes.length === 1 && verdict.codes[0] === "ci_not_reported") verdict = judge(await repoHasWorkflows(repo, sha, d));
+  return { verdict, scope };
+}
+
 async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, memory, actions }) {
   const pr = await d.github.getPull(repo, number, d.ghDeps);
   const sha = String(pr?.head?.sha || "");
@@ -644,7 +721,7 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   } catch {
     checks = null; // unreadable checks block the merge
   }
-  const verdict = mayAutoMerge({
+  const lowVerdict = mayAutoMerge({
     pr,
     review,
     checks,
@@ -658,9 +735,13 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
 
   // Oversight category of this change: touching the factory itself or a restricted area always needs a human.
   const change = classifyChange({ labels: pr.labels, files, risk, title: pr.title });
-  const policyOnly = verdict.codes.filter((c) => c !== "autonomy_draft_only" && c !== "breaker_tripped");
-  const record = (decision, extra = {}) => {
-    const key = `${repo}#${number}@${sha}|${decision}|${verdict.codes.join(",")}`;
+  const testedActive = effective === "auto_merge_tested" && risk.risk === "medium";
+  // The medium-risk rung is evaluated for every medium PR, enabled or not: when it is not enabled this is the dry run.
+  const tested = risk.risk === "medium" ? await evaluateTested({ repo, repoCfg, cfg, pr, sha, files, review, checks, reviews, risk, change, breaker, active: testedActive, d }) : null;
+  const verdict = testedActive ? tested.verdict : lowVerdict;
+  const policy = testedActive ? TESTED_POLICY_ID : POLICY_ID;
+  const record = (decision, extra = {}, as = { verdict, policy }) => {
+    const key = `${repo}#${number}@${sha}|${as.policy}|${decision}|${as.verdict.codes.join(",")}`;
     const act = decision === "merge" || decision === "mark_ready";
     if (!act && memory.has(key)) return;
     memory.add(key);
@@ -672,26 +753,39 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
       decision,
       mode: effective,
       risk: risk.risk,
-      policy: POLICY_ID,
-      codes: verdict.codes,
-      reasons: verdict.reasons.map((r) => cleanText(r, 160)).slice(0, 12),
+      policy: as.policy,
+      codes: as.verdict.codes,
+      reasons: as.verdict.reasons.map((r) => cleanText(r, 160)).slice(0, 12),
       ...extra,
     });
   };
 
   // draft_only (or breaker tripped): record and, once the picture is final, leave one note per sha.
-  if (effective !== "auto_merge_low_risk") {
+  if (!LOW_RUNG_LEVELS.includes(effective)) {
+    const policyOnly = lowVerdict.codes.filter((c) => c !== "autonomy_draft_only" && c !== "breaker_tripped");
     const would = policyOnly.length === 0;
     record(would ? "would_merge" : "blocked");
+    // Dry run of the medium rung: its own decision, under its own policy id, so counts can be told apart.
+    let testedWould = false;
+    if (tested) {
+      testedWould = tested.verdict.ok;
+      record(testedWould ? "would_merge" : "blocked", { scope: tested.scope.stats }, { verdict: tested.verdict, policy: TESTED_POLICY_ID });
+    }
     const approval = requiresApproval({ action: "merge", category: change.category, oversight: resolveOversight(d.config, repo) });
-    if (policyOnly.every((c) => !TRANSIENT_CODES.has(c))) await postNoteOnce(repo, number, sha, d, { verdict, risk, wouldMerge: would, breaker, approval });
-    actions.push({ repo, pr_number: number, action: would ? "would_merge" : "blocked", codes: verdict.codes });
+    if (policyOnly.every((c) => !TRANSIENT_CODES.has(c))) await postNoteOnce(repo, number, sha, d, { verdict: lowVerdict, risk, wouldMerge: would, breaker, approval, testedWould });
+    actions.push({ repo, pr_number: number, action: would ? "would_merge" : "blocked", codes: lowVerdict.codes });
+    if (tested) actions.push({ repo, pr_number: number, action: testedWould ? "would_merge_tested" : "blocked_tested", codes: tested.verdict.codes });
     return {};
   }
 
   if (!verdict.ok) {
-    record("blocked");
+    record("blocked", testedActive ? { scope: tested.scope.stats } : {});
     actions.push({ repo, pr_number: number, action: "blocked", codes: verdict.codes });
+    // A repo on the low-risk rung gets the medium rung's dry run too, so its would_merge count is visible before opting in.
+    if (tested && !testedActive) {
+      record(tested.verdict.ok ? "would_merge" : "blocked", { scope: tested.scope.stats }, { verdict: tested.verdict, policy: TESTED_POLICY_ID });
+      actions.push({ repo, pr_number: number, action: tested.verdict.ok ? "would_merge_tested" : "blocked_tested", codes: tested.verdict.codes });
+    }
     return {};
   }
   if (mergedThisTick) {
@@ -709,7 +803,7 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
     repoCfg,
     config: d.config,
     ref: `pr#${number}@${sha}`,
-    summary: `Merge pull request #${number} "${cleanText(pr.title, 80)}" at ${sha.slice(0, 10)} into ${repoCfg.default_branch} (${repoCfg.release.merge_method}). It passed every release policy gate.`,
+    summary: `Merge pull request #${number} "${cleanText(pr.title, 80)}" at ${sha.slice(0, 10)} into ${repoCfg.default_branch} (${repoCfg.release.merge_method}). It passed every release policy gate (${policy}).`,
     risk: `${risk.risk}${change.category ? `; category ${change.category}: ${change.reasons.join("; ")}` : ""}`,
     details: { links: [pr.html_url].filter(Boolean) },
     deps: d.oversightDeps,
@@ -767,15 +861,15 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
     actions.push({ repo, pr_number: number, action: "merge_failed" });
     return {};
   }
-  d.ledger.appendEvent({ type: "auto_merged", repo, pr_number: number, head_sha: sha, merge_sha: res.sha, method: repoCfg.release.merge_method, policy: POLICY_ID });
+  d.ledger.appendEvent({ type: "auto_merged", repo, pr_number: number, head_sha: sha, merge_sha: res.sha, method: repoCfg.release.merge_method, policy });
   d.ledger.appendEvent({ type: "pr_merged", repo, pr_number: number, pr_url: pr.html_url, branch: pr.head.ref, merge_sha: res.sha, auto: true });
   actions.push({ repo, pr_number: number, action: "merged", merge_sha: res.sha });
   try {
-    await d.github.commentIssue(repo, number, `${NOTE_MARKER}\nMerged by the release policy ${POLICY_ID} at head ${sha.slice(0, 10)}. Post-merge checks follow.`, d.ghDeps);
+    await d.github.commentIssue(repo, number, `${NOTE_MARKER}\nMerged by the release policy ${policy} at head ${sha.slice(0, 10)}. Post-merge checks follow.`, d.ghDeps);
   } catch {
     /* the merge already happened; the ledger has it */
   }
-  await postMerge(repo, repoCfg, pr, res.sha, d, actions);
+  await postMerge(repo, repoCfg, pr, res.sha, d, actions, policy);
   return { merged: true };
 }
 

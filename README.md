@@ -50,6 +50,7 @@ Set per repo with `autonomy`:
 | --- | --- |
 | `draft_only` (default) | Everything stops at a draft PR. The factory only records and comments what it would have merged, so you can watch its judgment before trusting it. |
 | `auto_merge_low_risk` | The harness merges PRs that pass every gate: low risk (tests, docs, markdown only), small diff, an allowed author, a clean current review, passing checks, no `hold` label, settle time elapsed. Deploys run only through your own `deploy_command`, only after a green post-merge check. |
+| `auto_merge_tested` | Everything above, plus medium-risk PRs (source changes) that carry hard evidence: the worker's tests passed on this exact commit, all CI checks succeeded, the diff brings its own tests, it is small (120 lines, 5 files by default), touches no sensitive path (billing, analytics, privacy, auth, dependencies, CI, store or release files), is under 7 days old, and is the repo's only medium merge in 24 hours. One failed post-merge check trips the breaker. Never deploys. Dry-run decisions are recorded under `auto_merge_tested/v1` while a repo is still on a lower level. See [docs/AUTONOMY.md](docs/AUTONOMY.md). |
 
 Kill switches: `agentctl pause <hours>`, and `touch ~/.claudevin/factory/PAUSE` for the factory loop.
 

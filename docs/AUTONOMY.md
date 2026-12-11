@@ -1,11 +1,12 @@
 # Autonomy
 
-Per repo, `autonomy` is one of two strings. Any other value is a config error.
+Per repo, `autonomy` is one of three strings. Any other value is a config error. Each level includes the one above it.
 
 | Value | Meaning |
 | --- | --- |
 | `draft_only` (default) | Nothing merges without a human. The factory only records decisions and posts notes. |
 | `auto_merge_low_risk` | The harness merges only PRs that pass every gate in `factory/policy.mjs`. |
+| `auto_merge_tested` | Everything `auto_merge_low_risk` does, plus a second, much stricter rung for MEDIUM-risk PRs that come with hard test evidence. See [The tested rung](#the-tested-rung-auto_merge_tested). |
 
 Everything defaults to doing nothing. A repo that never sets `autonomy` never has a PR merged,
 marked ready, reverted or deployed by this code.
@@ -49,6 +50,8 @@ what you would have merged yourself.
 | `checks_unavailable`, `checks_failing`, `checks_pending` | every check on the head sha succeeded (skipped and neutral count as passing) |
 | `no_tests_evidence` | with no checks at all, the worker marker `<!-- claudevin:tests=pass -->` must be present |
 
+(`autonomy_draft_only` also accepts `auto_merge_tested`, which includes this rung.)
+
 `require_reviewer_clean: false` relaxes only the findings gates (`review_incomplete` through
 `tests_failed`). A current review by an allowed actor is still required.
 
@@ -67,6 +70,100 @@ after `<!-- claudevin:pr -->` and before the first `## ` heading:
 `<!-- claudevin:tests=pass -->` or `<!-- claudevin:tests=fail -->`. A marker anywhere else
 (for example inside the model's summary) is ignored. Until the worker writes it, repos with no CI never
 auto-merge, which is the safe failure.
+
+## The tested rung (`auto_merge_tested`)
+
+Why it exists: in the first dry runs nearly every PR was medium risk (it touches source, not just tests and docs), so the
+low-risk rung merged nothing. This rung lets a medium PR merge, but only on hard evidence, never on the model's say-so.
+It is off everywhere by default, per repo opt-in by config only, and no code ever raises a repo to it.
+
+Policy id `auto_merge_tested/v1`, a different id from `auto_merge_low_risk/v1`. A medium-risk PR is routed to this rung;
+low-risk PRs still use the low rung, high-risk PRs never auto-merge. `mayAutoMergeTested` is a pure function; every
+failing gate adds a code and a reason, and anything unknown or missing blocks.
+
+### Gates (all of them, in addition to every non-risk gate above)
+
+| Code(s) | Gate |
+| --- | --- |
+| `autonomy_not_tested`, `breaker_tripped` | repo autonomy is `auto_merge_tested` and the breaker is not tripped |
+| `risk_not_medium` | `classifyRisk` returned `medium` (it also returns `high` for an unknown or truncated file list) |
+| `no_test_commands`, `post_merge_check_missing`, `revert_disabled` | the repo has `test_commands`, `release.post_merge_check` re-runs every one of them on the merge commit, and `revert_on_failure` is true (also a config error at load time) |
+| `tests_marker_missing`, `tests_marker_failed` | the worker marker `<!-- claudevin:tests=pass -->` is in the trusted PR header |
+| `tests_not_on_head` | the header also carries `<!-- claudevin:tests-sha=<40 hex> -->` and it equals the CURRENT head sha. A later push, or an old PR from before this marker existed, is therefore "not tested" |
+| `checks_unavailable`, `checks_failing`, `checks_pending`, `checks_not_success` | every check on the head sha is `success` (skipped and neutral do NOT count here, unlike the low rung) |
+| `ci_not_reported` | no check ran on the head sha: allowed only when the repo is known to have NO `.github/workflows` at that sha. A repo that has workflows but shows no check, or where that cannot be read, is blocked |
+| `review_incomplete`, `blocker_finding`, `major_finding`, `review_checks_failed`, `tests_failed`, `stale_review`, `no_review` | a harness review by an allowed actor exists for the current head sha, includes the model review, has zero blocker and zero major findings and all deterministic checks passed. `require_reviewer_clean: false` is ignored on this rung, and a missing count counts as a finding |
+| `pr_too_old`, `age_unknown` | the PR was created at most `release.tested.max_age_days` (default and maximum 7) days ago |
+| `not_mergeable`, `recently_updated`, `clock_unknown` | GitHub says `mergeable: true` (not "unknown"), and nothing changed in the last 10 minutes |
+| `diff_too_large`, `too_many_files` | at most `release.tested.max_changed_lines` (default 120, ceiling 400) changed lines and `max_files` (default 5, ceiling 20) files |
+| `file_list_incomplete`, `no_files` | the file list matches the PR's own file count and every entry has a name and line counts (fail closed) |
+| `sensitive_path` | no file (either name of a rename) is a sensitive path, see below |
+| `diff_without_tests`, `tests_weakened`, `tests_disabled`, `no_source_change` | test evidence, see below |
+| `owner_category` | `classifyChange` says the PR is not an ordinary change: it touches the factory itself, a restricted area (store listing, pricing, billing, permissions, privacy, dependencies, auth) or carries a needs-owner label |
+| `daily_cap_reached`, `daily_cap_unknown` | no medium PR was auto-merged in this repo in the last 24 hours (rolling, counted from `auto_merged` events with this policy id) |
+
+### Sensitive paths (refused outright)
+
+Everything `classifyRisk` calls high (deny paths, CI and workflow files, lockfiles, migrations, auth and secret-like names)
+plus: dependency manifests; billing, payment, subscription, purchase, paywall, pricing, Stripe and RevenueCat code;
+analytics, telemetry, tracking and crash-reporting code; privacy, consent, GDPR, cookie and legal files; store listing and
+release files (`fastlane`, store metadata and screenshots, `release*`, `deploy*`, Android manifest, Info.plist,
+entitlements, Xcode project files); permission and build or infra config (Dockerfile, fly.toml, wrangler, Makefile,
+gradle, CODEOWNERS, dependabot); hidden files and directories (anything starting with a dot); generated, minified,
+vendored and binary files. Matching is by substring on the path with separators removed (so `InAppPurchase.swift` and
+`in_app_purchase.py` both hit) plus camelCase-aware tokens for auth and secret names. It is deliberately broad: a false
+positive costs one human merge, a miss costs a bad one. `classifyRisk` itself is unchanged, so the low rung behaves
+exactly as before.
+
+### Test evidence (conservative rule)
+
+The worker's passing marker proves the repo's suite passed on the head sha. That does not show the suite exercises the
+changed code, so the diff must also carry tests. Rule A (default), all of:
+
+1. every changed source file has a changed test file of the same name (`x.mjs` with `x.test.mjs`, `x.spec.*`, `x_test.*`,
+   `test_x.*`, `XTest.*`), and every source file is a code file (a changed `.css`, `.json`, `.html` cannot be matched by name);
+2. the changed test files add at least 3 lines, at least one added line looks like an assertion (`assert`, `expect`,
+   `should`, `toBe`...), and test additions are at least a quarter of the changed source lines;
+3. tests are not weakened: no test file is deleted, test files do not lose more lines than they gain, and no added line
+   skips, disables or focuses a test (`it.skip`, `.only`, `xit`, `@Ignore`, `pytest.mark.skip`...);
+4. there is at least one changed source file (a PR with nothing but tests and docs is the low rung's job).
+
+Rule B is opt-in (`release.tested.counterpart_coverage: true`): when the diff has no tests, a PR still qualifies if EVERY
+changed source file has a counterpart test file already in the repo at the head sha (same directory, an adjacent
+`test`, `tests` or `__tests__` directory, or for non-generic names a top-level test directory). That is a name match,
+not measured coverage; use it only for repos whose suite is organised file-for-file. If the repo file list cannot be
+read it counts as no evidence.
+
+### Breaker, revert and deploys
+
+Same machinery as the low rung (post-merge check in a fresh worktree of the merge commit, draft revert PR on failure,
+`<state>/factory/breaker.json`, only a human re-arms), with a stricter threshold: ONE medium-rung auto-merge that fails
+its post-merge check or is reverted (by the harness or by hand) in 7 days trips the breaker and the whole repo goes back
+to `draft_only`. Failures of low-rung merges at this level still need two. The harness never runs `deploy_command`
+after a medium-rung merge (it records `deploy_not_for_medium_risk`); a human ships it. Oversight is unchanged: with the
+default `approve_key_actions` the merge still waits for `/approve`.
+
+### Dry run and how to enable
+
+With `draft_only` or `auto_merge_low_risk`, every medium-risk PR also gets a `release_decision` event with
+`policy: "auto_merge_tested/v1"` (`would_merge` or `blocked`, with codes and the `scope` stats). The existing low-rung
+decisions keep their own policy id and the weekly retro and self-improve counts ignore the tested ones. The would-merge
+note on the PR gets one extra sentence when the tested rung would also merge it. Count them:
+
+```
+grep '"policy":"auto_merge_tested/v1"' <state>/ledger.jsonl | grep -c '"decision":"would_merge"'
+```
+
+Enable only after reading those decisions for a while, one repo at a time:
+
+```
+"autonomy": "auto_merge_tested",
+"test_commands": [["npm", "test"]],
+"release": { "post_merge_check": [["npm", "test"]], "revert_on_failure": true, "tested": { "max_changed_lines": 120, "max_files": 5 } }
+```
+
+The worker must be the version that writes the `tests-sha` marker, or no PR can qualify. Pushes added to an existing PR
+branch do not refresh the marker, so such a PR stays blocked until a human merges it.
 
 ## What auto_merge_low_risk does
 
@@ -91,7 +188,7 @@ The kill switch is checked again right before marking ready and right before the
 
 ## Circuit breaker
 
-If 2 distinct auto-merged PRs merged in the last 7 days were reverted or failed their post-merge check
+If 2 distinct auto-merged PRs merged in the last 7 days (1 for the medium-risk rung, see above) were reverted or failed their post-merge check
 (`post_merge_check ok=false`, `revert_opened`, or a revert commit found on the default branch), the
 repo's effective autonomy becomes `draft_only`: the file `<state>/factory/breaker.json` is written,
 `breaker_tripped` is logged and `factory.notify_command` runs. Only a human deleting that file re-arms
@@ -129,5 +226,4 @@ areas always wait. Raising autonomy is a config edit by a human; no code does it
 ## Never
 
 The factory never edits `config/repos.json`, never changes its own guardrails, allowlists, deny paths or
-autonomy level, never pushes to the default branch, never force-pushes, never merges a high or medium
-risk PR, never merges a revert PR, and never approves a review (reviews are COMMENT only).
+autonomy level, never pushes to the default branch, never force-pushes, never merges a high risk PR, never merges a medium risk PR unless the repo opted in to `auto_merge_tested`, never merges a revert PR, and never approves a review (reviews are COMMENT only).

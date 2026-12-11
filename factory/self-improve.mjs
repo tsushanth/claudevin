@@ -22,6 +22,7 @@ import { cleanText, extractJsonWithKey, loadDeps } from "./scouts/ideas.mjs";
 import { objectiveBrief } from "./objective.mjs";
 import { PROMPT_NAMES, MAX_PROMPT_CHARS, promptInfo, validateReplacement, installOverride, rollbackPrompt } from "./prompts.mjs";
 import { loadPrompt } from "./prompts.mjs";
+import { TESTED_POLICY_ID } from "./policy.mjs";
 import { renderTemplate } from "../knowledge/store.mjs";
 import { inFactory, readJson, readText, writeJson, writeText, removeFile, sha256, withTempDir } from "./factory-fs.mjs";
 
@@ -117,7 +118,7 @@ export function buildFacts({ events, repo, now }) {
     return t;
   };
   const blocked = {};
-  for (const e of ev.filter((x) => x.type === "release_decision")) for (const c of e.codes || []) blocked[c] = (blocked[c] || 0) + 1;
+  for (const e of ev.filter((x) => x.type === "release_decision" && x.policy !== TESTED_POLICY_ID)) for (const c of e.codes || []) blocked[c] = (blocked[c] || 0) + 1;
   const reviews = ev.filter((x) => x.type === "review_posted");
   const outcomes = ev
     .filter((x) => x.type === "objective_outcome")

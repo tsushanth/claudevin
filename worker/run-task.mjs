@@ -150,12 +150,16 @@ function addedLines(diff) {
     .join("\n");
 }
 
-function buildPrBody({ task, run, stat, tests, device = { status: "none" }, d }) {
+function buildPrBody({ task, run, stat, tests, device = { status: "none" }, testedSha = null, d }) {
   const lines = [];
   lines.push("<!-- claudevin:pr -->");
   // Machine-readable test result for the release policy. It must stay above the first "## " heading,
   // because the policy trusts this header only, not the model-written summary below.
-  if (tests.status === "passing") lines.push("<!-- claudevin:tests=pass -->");
+  if (tests.status === "passing") {
+    lines.push("<!-- claudevin:tests=pass -->");
+    // Which commit the tests ran on: the medium-risk release rung only trusts the marker for exactly this sha.
+    if (/^[0-9a-f]{40}$/i.test(String(testedSha || ""))) lines.push(`<!-- claudevin:tests-sha=${String(testedSha).toLowerCase()} -->`);
+  }
   else if (tests.status === "failing") lines.push("<!-- claudevin:tests=fail -->");
   if (["pass", "fail", "skipped"].includes(device.status)) lines.push(`<!-- claudevin:device=${device.status} -->`);
   lines.push(`Draft pull request opened by claudevin for task \`${task.id}\`.`);
@@ -405,7 +409,9 @@ export async function runTask(task, deps = {}) {
     const title = clip(String(task.spec?.title || `Agent change for ${task.id}`).replace(/\s+/g, " "), 100);
     await must([...COMMIT_IDENTITY, "commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", `${title}\n\nCo-authored-by: Claude <noreply@anthropic.com>`], wt);
 
-    // 8. Tests (a failing run still opens the draft PR, labelled in the body).
+    // 8. Tests (a failing run still opens the draft PR, labelled in the body). They run on the commit just made,
+    // which is exactly what step 9 pushes; its sha goes into the PR header next to the pass marker.
+    const testedSha = (await must(["rev-parse", "HEAD"], wt)).trim();
     const tests = { status: repoCfg.test_commands.length ? "passing" : "none", output: "" };
     for (const cmd of repoCfg.test_commands) {
       const r = await d.runCmd(cmd[0], cmd.slice(1), { cwd: wt, timeoutMs, env: repoCfg.env });
@@ -446,7 +452,7 @@ export async function runTask(task, deps = {}) {
       else if (device.status === "pass" || device.status === "fail") message += `\nDevice check: ${device.status === "pass" ? "passing" : "failing"}`;
       notes = `pushed to existing PR branch, tests ${tests.status}`;
     } else {
-      const body = buildPrBody({ task, run, stat, tests, device, d });
+      const body = buildPrBody({ task, run, stat, tests, device, testedSha, d });
       pr = await d.github.createDraftPull(task.repo, { title, head: branch, base: defaultBranch, body }, { gh: d.gh });
       message = `I opened a draft pull request: ${pr.html_url}`;
       notes = `draft PR opened, tests ${tests.status}`;

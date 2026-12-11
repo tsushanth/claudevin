@@ -21,6 +21,7 @@ import path from "node:path";
 import { stateDir } from "../lib/paths.mjs";
 import * as guardLib from "../lib/guard.mjs";
 import * as ledgerLib from "../lib/ledger.mjs";
+import { TESTED_POLICY_ID } from "./policy.mjs";
 
 export const WINDOW_DAYS = 30;
 export const OBJECTIVE_WINDOW_DAYS = 60; // objective outcomes arrive slowly (horizon days after a merge)
@@ -198,7 +199,8 @@ export function retroFacts({ events = [], tasks = [], now } = {}) {
   const count = (type, pred = () => true) => inWeek.filter((e) => e.type === type && pred(e)).length;
   const w = computeWeights({ events, tasks, now: end });
   const blocked = {};
-  for (const e of inWeek.filter((x) => x.type === "release_decision")) for (const c of e.codes || []) blocked[c] = (blocked[c] || 0) + 1;
+  // Dry-run decisions of the medium-risk rung are a separate policy: they must not blur the low-risk numbers.
+  for (const e of inWeek.filter((x) => x.type === "release_decision" && x.policy !== TESTED_POLICY_ID)) for (const c of e.codes || []) blocked[c] = (blocked[c] || 0) + 1;
   const finished = {};
   for (const e of inWeek.filter((x) => x.type === "task_finished")) finished[e.outcome || "none"] = (finished[e.outcome || "none"] || 0) + 1;
   const facts = {
@@ -207,7 +209,7 @@ export function retroFacts({ events = [], tasks = [], now } = {}) {
     prs_merged: count("pr_merged"),
     prs_closed_unmerged: count("pr_closed"),
     auto_merged: count("auto_merged"),
-    would_merge_decisions: count("release_decision", (e) => e.decision === "would_merge"),
+    would_merge_decisions: count("release_decision", (e) => e.decision === "would_merge" && e.policy !== TESTED_POLICY_ID),
     post_merge_check_failures: count("post_merge_check", (e) => e.ok === false),
     reverts_opened: count("revert_opened"),
     deploys: count("deploy", (e) => e.ok === true),
