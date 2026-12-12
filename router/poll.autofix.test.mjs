@@ -7,7 +7,7 @@ import { normalizeConfig } from "../lib/config.mjs";
 import * as queue from "../lib/queue.mjs";
 import * as ledger from "../lib/ledger.mjs";
 import { renderReview } from "../knowledge/reviewer.mjs";
-import { pollOnce, REVIEW_MARKER, loadState } from "./poll.mjs";
+import { pollOnce, autofixBackfill, REVIEW_MARKER, loadState } from "./poll.mjs";
 
 const REPO = "acme/widgets";
 const NOW = new Date("2026-12-12T10:00:00Z");
@@ -77,15 +77,21 @@ const tasks = () => queue.list().filter((t) => t.kind === "comment"); // review 
 const events = (type) => ledger.readEvents({ type });
 const MAJOR = [{ severity: "major", file: "src/a.js", note: "applyScratchThat runs before applySpokenPunctuation" }];
 
-test("review_autofix is OFF by default: no task, no ledger event, no CI or base-branch reads", async () => {
-  const w = world();
-  addPr(w);
-  addReview(w, 5, "sha1", MAJOR);
-  await poll(w, mkConfig());
-  await poll(w, mkConfig({ autofix: { enabled: false } }));
-  assert.equal(tasks().length, 0);
-  assert.equal(events("review_autofix_enqueued").length + events("review_autofix_skipped").length, 0);
-  assert.equal(w.calls.some((c) => c.includes("check-runs") || c.includes("git/ref")), false);
+test("review_autofix is ON by default (no block), and enabled:false still turns it off with no CI or base-branch reads", async () => {
+  const on = world();
+  addPr(on);
+  addReview(on, 5, "sha1", MAJOR);
+  await poll(on, mkConfig());
+  assert.equal(tasks().length, 1, "a repo with no review_autofix block gets the loop");
+  assert.equal(tasks()[0].dedupe_key, `autofix:${REPO}#5:sha1`);
+
+  const off = world();
+  addPr(off, { n: 6, ref: "claude/y", sha: "sha6" });
+  addReview(off, 6, "sha6", MAJOR);
+  const before = tasks().length;
+  await poll(off, mkConfig({ autofix: { enabled: false } }));
+  assert.equal(tasks().length, before, "enabled:false is skipped");
+  assert.equal(off.calls.some((c) => c.includes("check-runs") || c.includes("git/ref")), false);
 });
 
 test("major finding on the current head becomes ONE follow-up comment task that continues the PR branch", async () => {
@@ -210,15 +216,27 @@ test("untrusted reviews and stale reviews never trigger a fix", async () => {
   assert.equal(JSON.stringify(w.reviews).includes(REVIEW_MARKER), true);
 });
 
-test("a hold label leaves the PR alone (logged once)", async () => {
+test("a hold, do-not-merge or needs-owner label does not stop the fix: the PR is fixed like any other", async () => {
   const w = world();
-  addPr(w, { sha: "sha1", labels: ["hold"] });
+  addPr(w, { n: 5, sha: "sha1", labels: ["hold"] });
   addReview(w, 5, "sha1", MAJOR);
+  addPr(w, { n: 6, ref: "claude/z", sha: "sha6", labels: ["needs-owner", "do-not-merge"] });
+  addReview(w, 6, "sha6", MAJOR);
   const cfg = mkConfig({ autofix: ON });
   await poll(w, cfg);
   await poll(w, cfg);
+  assert.deepEqual(tasks().map((t) => t.dedupe_key).sort(), [`autofix:${REPO}#5:sha1`, `autofix:${REPO}#6:sha6`]);
+  assert.equal(events("review_autofix_skipped").some((e) => e.reason === "hold_label"), false);
+  assert.equal(events("review_autofix_enqueued").length, 2);
+  assert.equal(w.posts.length, 0, "the loop still labels and merges nothing");
+});
+
+test("a held PR on a repo with enabled:false is still skipped", async () => {
+  const w = world();
+  addPr(w, { sha: "sha1", labels: ["hold"] });
+  addReview(w, 5, "sha1", MAJOR);
+  await poll(w, mkConfig({ autofix: { enabled: false } }));
   assert.equal(tasks().length, 0);
-  assert.deepEqual(events("review_autofix_skipped").map((e) => e.reason), ["hold_label"]);
 });
 
 test("conflict with the default branch queues a merge task, once per base sha, and counts as an attempt", async () => {
@@ -360,4 +378,113 @@ test("a secret-looking string in a finding is never copied into a task", async (
   await poll(w, mkConfig({ autofix: ON }));
   assert.equal(tasks().length, 0);
   assert.equal(events("review_autofix_skipped")[0].reason, "secret_in_findings");
+});
+
+// ---------------------------------------------------------------- agentctl autofix-backfill
+
+const backfill = (w, config, opts) => autofixBackfill({ config, gh: w.gh, now: () => NOW }, opts);
+const rowFor = (res, n) => res.repos[0].rows.filter((r) => r.pr === n);
+
+test("backfill: enqueues findings, conflict and failing-check PRs, skips clean and non-agent PRs, and a second run does nothing", async () => {
+  const w = world();
+  addPr(w, { n: 5, ref: "claude/a", sha: "s5" }); // findings (and held: still fixed)
+  w.pulls[0].labels = [{ name: "hold" }];
+  addReview(w, 5, "s5", MAJOR);
+  addPr(w, { n: 6, ref: "claude/b", sha: "s6" }); // conflict
+  addReview(w, 6, "s6", []);
+  w.mergeable["6"] = false;
+  addPr(w, { n: 7, ref: "claude/c", sha: "s7" }); // failing check
+  addReview(w, 7, "s7", []);
+  w.checkRuns.s7 = [{ name: "unit", status: "completed", conclusion: "failure" }];
+  addPr(w, { n: 8, ref: "claude/d", sha: "s8" }); // clean
+  addReview(w, 8, "s8", [{ severity: "minor", file: "", note: "nit" }]);
+  addPr(w, { n: 9, ref: "feature/human", sha: "s9" }); // not an agent branch: not considered
+  addReview(w, 9, "s9", MAJOR);
+  const cfg = mkConfig({ autofix: ON });
+
+  const res = await backfill(w, cfg);
+  assert.equal(res.repos[0].open, 5);
+  assert.equal(res.repos[0].candidates, 4);
+  assert.deepEqual(res.totals, { enqueued: 3, would_enqueue: 0, skipped: 0, deferred: 0, clean: 1 });
+  assert.equal(rowFor(res, 5)[0].outcome, "enqueued");
+  assert.equal(rowFor(res, 5)[0].reason, "review_findings");
+  assert.equal(rowFor(res, 6)[0].reason, "conflicts");
+  assert.equal(rowFor(res, 7)[0].reason, "failing_checks");
+  assert.equal(rowFor(res, 8)[0].outcome, "clean");
+  assert.deepEqual(tasks().map((t) => t.dedupe_key).sort(), [`autoconflict:${REPO}#6:base1`, `autofix:${REPO}#5:s5`, `autofix:${REPO}#7:s7`]);
+  assert.equal(events("review_autofix_enqueued").every((e) => e.backfill === true), true);
+  assert.equal(w.posts.length, 0);
+
+  // Second run: nothing new, even after the first tasks finished.
+  const again = await backfill(w, cfg);
+  assert.equal(again.totals.enqueued, 0);
+  for (const t of queue.list({ status: "queued" })) queue.finish(t.id, "done", { outcome: "pr_opened" });
+  const third = await backfill(w, cfg);
+  assert.equal(third.totals.enqueued, 0);
+  assert.equal(tasks().length, 3);
+  // ... and the normal poll agrees.
+  const r = await poll(w, cfg);
+  assert.deepEqual(r.enqueued, []);
+});
+
+test("backfill ignores max_per_day for this run, but still honours max_attempts_per_pr", async () => {
+  const w = world();
+  for (const n of [1, 2, 3]) {
+    addPr(w, { n, ref: `claude/p${n}`, sha: `s${n}` });
+    addReview(w, n, `s${n}`, MAJOR);
+  }
+  const cfg = mkConfig({ autofix: { enabled: true, max_per_day: 1 } });
+  const res = await backfill(w, cfg);
+  assert.equal(res.totals.enqueued, 3, "3 tasks although max_per_day is 1");
+  assert.equal(loadState(st.dir).repos[REPO].autofix.day.count, 0, "the backfill does not use up the day's budget");
+
+  // A PR that already used its attempts is skipped with the reason.
+  const w2 = world();
+  addPr(w2, { n: 4, ref: "claude/q", sha: "s4" });
+  addReview(w2, 4, "s4", MAJOR);
+  const state = loadState(st.dir);
+  state.repos[REPO].autofix.attempts["4"] = 2;
+  (await import("./poll.mjs")).saveState(st.dir, state);
+  const res2 = await backfill(w2, cfg);
+  assert.equal(res2.totals.enqueued, 0);
+  assert.deepEqual(rowFor(res2, 4).map((r) => [r.outcome, r.reason]), [["skipped", "max_attempts_reached"]]);
+});
+
+test("backfill --dry changes nothing; --repo limits the scan; a disabled repo is reported and skipped", async () => {
+  const w = world();
+  addPr(w, { sha: "sha1" });
+  addReview(w, 5, "sha1", MAJOR);
+  const cfg = mkConfig({ autofix: ON });
+  const dry = await backfill(w, cfg, { dry: true, repo: REPO });
+  assert.equal(dry.dry, true);
+  assert.deepEqual(dry.totals, { enqueued: 0, would_enqueue: 1, skipped: 0, deferred: 0, clean: 0 });
+  assert.equal(tasks().length, 0);
+  assert.equal(events("review_autofix_enqueued").length, 0);
+  assert.equal(w.posts.length, 0);
+  assert.equal(loadState(st.dir).repos[REPO], undefined, "no state written");
+  const real = await backfill(w, cfg);
+  assert.equal(real.totals.enqueued, 1, "a dry run does not use up the PR");
+
+  const bad = await backfill(w, cfg, { repo: "acme/other" });
+  assert.match(bad.error, /not enabled/);
+
+  const off = world();
+  addPr(off, { sha: "sha1" });
+  addReview(off, 5, "sha1", MAJOR);
+  const res = await backfill(off, mkConfig({ autofix: { enabled: false } }));
+  assert.deepEqual(res.repos[0].rows.map((r) => r.reason), ["autofix_disabled"]);
+  assert.equal(res.totals.enqueued, 0);
+});
+
+test("backfill: a PR with a fix already queued, or no review for its head yet, is skipped with the reason", async () => {
+  const w = world();
+  addPr(w, { n: 5, ref: "claude/a", sha: "s5" });
+  addReview(w, 5, "s5", MAJOR);
+  addPr(w, { n: 6, ref: "claude/b", sha: "s6" }); // no review yet
+  const cfg = mkConfig({ autofix: ON });
+  await poll(w, cfg); // the normal poll queues PR 5
+  const res = await backfill(w, cfg);
+  assert.equal(res.totals.enqueued, 0);
+  assert.equal(rowFor(res, 5)[0].reason, "fix_already_queued_or_running");
+  assert.equal(rowFor(res, 6)[0].reason, "no_review_for_current_head");
 });

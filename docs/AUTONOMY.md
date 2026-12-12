@@ -230,7 +230,7 @@ autonomy level, never pushes to the default branch, never force-pushes, never me
 
 ## Review auto-fix does not change any of this
 
-The optional `review_autofix` loop ([ROUTER.md](ROUTER.md#review-auto-fix-opt-in-make-mergeable-loop)) only enqueues
+The `review_autofix` loop ([ROUTER.md](ROUTER.md#review-auto-fix-make-mergeable-loop), on by default) only enqueues
 follow-up tasks that push commits to an existing agent PR branch. It never merges, marks a PR ready, approves, requests
 changes, applies a label or edits the autonomy level. Every gate above still runs against the PR's new head sha, with
-a fresh review; a fixed PR is merged only if it passes them, exactly like any other.
+a fresh review; a fixed PR is merged only if it passes them, exactly like any other. A PR with a `hold`, `do-not-merge` or `needs-owner` label still gets its code fixed (the loop never merges); the label only keeps the merge gate closed, as before.

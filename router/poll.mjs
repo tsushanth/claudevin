@@ -373,8 +373,8 @@ async function pollReviewComments(ctx, repo, rc, rs, result, prefixes, startedAt
   if (allOk) rs.review_comments_since = new Date(startedAt.getTime() - 60000).toISOString();
 }
 
-/** Labels that mean "a human is holding this PR": the auto-fix loop leaves such PRs alone (same as the release gate). */
-const HOLD_LABELS = ["hold", "do-not-merge"];
+// A hold / do-not-merge / needs-owner label only matters to the merge policy (factory/policy.mjs). The auto-fix loop
+// never merges, so it fixes held PRs like any other (owner decision 2026-12-12).
 const NOTE_MARKER = "<!-- claudevin:note -->";
 const AUTO_KEY_RE = /^auto(?:fix|conflict):(.+)#(\d+):/;
 
@@ -403,7 +403,7 @@ async function fetchChecks(ctx, repo, sha) {
 }
 
 /**
- * Make-mergeable loop (opt-in, repo config review_autofix; docs/ROUTER.md "Review auto-fix"). For each open agent PR
+ * Make-mergeable loop (on by default, `review_autofix.enabled:false` turns it off per repo; docs/ROUTER.md "Review auto-fix"). For each open agent PR
  * it enqueues at most ONE follow-up `comment` task per situation that continues the PR branch:
  *   conflicts       the PR conflicts with the default branch (merge the default branch in; dedupe autoconflict:<repo>#<n>:<base sha>)
  *   review_findings the latest claudevin review is for the current head sha and has Blocker/Major findings (autofix:<repo>#<n>:<head sha>)
@@ -411,15 +411,26 @@ async function fetchChecks(ctx, repo, sha) {
  * It never merges, marks ready, approves or labels anything. Caps: max_attempts_per_pr (ever, all actions together)
  * and max_per_day (UTC day, per repo). After a fix is pushed the existing review flow reviews the new head sha, and
  * the loop looks again; it ends when the PR is clean or a cap is hit (one note is then posted on the PR).
+ *
+ * `opts` is used by `agentctl autofix-backfill` (autofixBackfill below): `backfill` ignores the per-day cap (and does
+ * not count against it), `dry` changes nothing (no enqueue, no ledger, no PR note; the caller must not save state),
+ * `report` collects one row per PR ({pr, action, outcome, reason}) and `stats` receives {open, candidates}.
  */
-async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
+async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes, opts = {}) {
   const cfg = rc.review_autofix;
-  if (!cfg?.enabled) return;
+  const { backfill = false, dry = false, report = null, stats = null } = opts;
+  if (!cfg?.enabled) {
+    if (report) report.push({ pr: null, action: null, outcome: "skipped", reason: "autofix_disabled" });
+    return;
+  }
   const { github, ghDeps, ledger } = ctx;
   const a = autofixState(rs);
   const today = ctx.now().toISOString().slice(0, 10);
   if (a.day.date !== today) a.day = { date: today, count: 0 };
-  const log = (type, pr, sha, extra) => ledger.appendEvent({ type, repo, pr_number: pr, head_sha: sha, ...extra });
+  const log = (type, pr, sha, extra) => (dry ? undefined : ledger.appendEvent({ type, repo, pr_number: pr, head_sha: sha, ...extra }));
+  const note = (pr, outcome, reason, action = null) => {
+    if (report) report.push({ pr, action, outcome, reason });
+  };
   const wants = (action) => cfg.actions.includes(action);
   const once = (key) => {
     if (a.logged.includes(key)) return false;
@@ -428,7 +439,9 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
   };
 
   const open = await github.listPulls(repo, { state: "open" }, ghDeps);
+  if (stats) stats.open = (open || []).length;
   const candidates = (open || []).filter((pr) => pr.head?.sha && pr.head?.repo?.full_name === repo && isAllowed(pr.user?.login, rc.allowed_actors) && (!cfg.only_agent_branches || agentBranch(pr.head?.ref, prefixes)));
+  if (stats) stats.candidates = candidates.length;
   if (!candidates.length) return;
 
   // A PR with a fix already queued or running is left alone, whatever the action, so two fixes never race.
@@ -457,6 +470,7 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
     const done = (type, reason, more = {}) => {
       remember(a.seen, seenKey);
       log(type, n, sha, { action, reason, ...more });
+      note(n, "skipped", reason, action);
     };
     const attempts = Number(a.attempts[n]) || 0;
     if (attempts >= cfg.max_attempts_per_pr) {
@@ -464,21 +478,27 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
       if (once(`exhausted:${n}`)) {
         log("review_autofix_needs_human", n, sha, { action, reason: "max_attempts_reached", attempts });
         try {
-          await github.commentIssue(repo, n, `${NOTE_MARKER}\nReview auto-fix stopped on this pull request: ${attempts} attempt(s) were made and the cap (${cfg.max_attempts_per_pr}) is reached, but it is still not clean (${action.replace("_", " ")}). A human needs to look at it.`, ghDeps);
+          if (!dry) await github.commentIssue(repo, n, `${NOTE_MARKER}\nReview auto-fix stopped on this pull request: ${attempts} attempt(s) were made and the cap (${cfg.max_attempts_per_pr}) is reached, but it is still not clean (${action.replace("_", " ")}). A human needs to look at it.`, ghDeps);
         } catch {
           // the ledger event is the record
         }
       }
       return "skipped";
     }
-    if (a.day.count >= cfg.max_per_day) {
+    if (!backfill && a.day.count >= cfg.max_per_day) {
       if (once(`limit:${today}:${seenKey}`)) log("review_autofix_skipped", n, sha, { action, reason: "max_per_day_reached", max: cfg.max_per_day });
+      note(n, "deferred", "max_per_day_reached", action);
       return "deferred"; // not marked as seen: retried after the UTC day rolls over
     }
     if (scanForSecrets(spec.body).length) {
       done("review_autofix_skipped", "secret_in_findings");
       return "skipped";
     }
+    if (dry) {
+      note(n, "would_enqueue", action, action);
+      return "dry";
+    }
+    const skippedBefore = result.skipped.length;
     const out = await tryEnqueue(
       ctx,
       result,
@@ -492,28 +512,34 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
       },
       { repo, number: n },
     );
-    if (!out.handled) return "deferred"; // quota or daily cap: retried next poll
+    if (!out.handled) {
+      note(n, "deferred", result.skipped[skippedBefore]?.reason || "deferred", action); // quota pause or max_runs_per_day: retried next poll
+      return "deferred";
+    }
     remember(a.seen, seenKey);
-    if (!out.task) return "skipped"; // the queue already had this exact task
+    if (!out.task) {
+      note(n, "skipped", "already_queued", action); // the queue already had this exact task
+      return "skipped";
+    }
     a.attempts[n] = attempts + 1;
-    a.day.count += 1;
+    if (!backfill) a.day.count += 1;
     const keys = Object.keys(a.attempts);
     for (const k of keys.slice(0, Math.max(0, keys.length - MAX_TRACKED))) delete a.attempts[k];
-    log("review_autofix_enqueued", n, sha, { action, reason: action, task_id: out.task.id, attempt: attempts + 1, max_attempts: cfg.max_attempts_per_pr });
+    log("review_autofix_enqueued", n, sha, { action, reason: action, task_id: out.task.id, attempt: attempts + 1, max_attempts: cfg.max_attempts_per_pr, ...(backfill ? { backfill: true } : {}) });
+    note(n, "enqueued", action, action);
     return "enqueued";
   };
 
   for (const pr of candidates) {
     const n = pr.number;
     const sha = pr.head.sha;
-    if (busy.has(n)) continue;
-    const labels = (pr.labels || []).map((l) => String(typeof l === "string" ? l : l?.name).toLowerCase());
-    if (labels.some((l) => HOLD_LABELS.includes(l))) {
-      if (once(`hold:${n}:${sha}`)) log("review_autofix_skipped", n, sha, { reason: "hold_label" });
+    if (busy.has(n)) {
+      note(n, "skipped", "fix_already_queued_or_running");
       continue;
     }
     if (!agentBranch(pr.head.ref, ["claude/"])) {
       if (once(`branch:${n}:${sha}`)) log("review_autofix_skipped", n, sha, { reason: "branch_not_continuable", branch: pr.head.ref });
+      note(n, "skipped", "branch_not_continuable");
       continue;
     }
 
@@ -525,14 +551,17 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
         const mkey = `${n}:${sha}:${base}`;
         if (!a.mergeable.includes(mkey)) {
           const full = await github.getPull(repo, n, ghDeps);
-          if (full?.mergeable === null || full?.mergeable === undefined) continue; // GitHub has not computed it yet
+          if (full?.mergeable === null || full?.mergeable === undefined) {
+            note(n, "skipped", "mergeable_not_computed_yet"); // GitHub has not computed it yet
+            continue;
+          }
           if (full.mergeable === false) {
             conflicting = true;
             const ckey = `c:${n}:${base}`;
             if (!a.seen.includes(ckey)) {
               const spec = buildConflictSpec({ number: n, defaultBranch: rc.default_branch });
               await attempt({ pr, action: "conflicts", dedupe: `autoconflict:${repo}#${n}:${base}`, seenKey: ckey, spec, extra: { merge_default: true } });
-            }
+            } else note(n, "skipped", "already_handled", "conflicts");
             continue;
           }
           remember(a.mergeable, mkey);
@@ -542,7 +571,10 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
 
     // 2. Review findings and failing checks on this head, in one attempt.
     const sKey = `${n}:${sha}`;
-    if (a.seen.includes(sKey)) continue;
+    if (a.seen.includes(sKey)) {
+      note(n, "skipped", "already_handled");
+      continue;
+    }
     let blocking = [];
     let review = null;
     if (rc.reviewer?.enabled) {
@@ -550,7 +582,10 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
       const reviews = await github.listReviews(repo, n, ghDeps);
       const marked = (reviews || []).filter((r) => typeof r.body === "string" && r.body.includes(REVIEW_MARKER) && isAllowed(r.user?.login, rc.allowed_actors));
       review = marked[marked.length - 1] || null;
-      if (!review || review.commit_id !== sha) continue; // not reviewed at this head yet; look again next poll
+      if (!review || review.commit_id !== sha) {
+        note(n, "skipped", "no_review_for_current_head"); // look again next poll
+        continue;
+      }
       blocking = wants("review_findings") ? extractBlockingFindings(review.body) : [];
     }
     const actionable = blocking.filter((f) => !isUnverifiableFinding(f.text));
@@ -566,7 +601,10 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
       } catch {
         checks = null; // unreadable: try again next poll
       }
-      if (checks === null) continue;
+      if (checks === null) {
+        note(n, "skipped", "checks_unreadable");
+        continue;
+      }
       failingChecks = checks.filter((c) => c.state === "failure").map((c) => c.name);
       pendingChecks = checks.some((c) => c.state === "pending");
       // The worker's own "tests failing" statement lives in the PR body, which a follow-up push does not rewrite.
@@ -585,15 +623,53 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
     if (unverifiableOnly) {
       remember(a.seen, sKey);
       log("review_autofix_skipped", n, sha, { action: "review_findings", reason: "only_unverifiable_findings", findings: blocking.length });
+      note(n, "skipped", "only_unverifiable_findings", "review_findings");
       continue;
     }
-    if (pendingChecks) continue; // wait for CI to finish before calling the PR clean
+    if (pendingChecks) {
+      note(n, "skipped", "checks_pending"); // wait for CI to finish before calling the PR clean
+      continue;
+    }
     // Clean: no conflict, a current review without blocking findings, no failing checks. The loop ends here.
     remember(a.seen, sKey);
+    note(n, "clean", "nothing_to_fix");
     if (review && rc.device_verify?.enabled && !conflicting) {
       log("device_verify_requested", n, sha, { branch: pr.head.ref, command: rc.device_verify.command });
     }
   }
+}
+
+/**
+ * One-time scan of every open agent PR (`agentctl autofix-backfill`): the same decisions and the same enqueue path and
+ * dedupe keys as the poll, but the per-day cap is ignored for this run (max_attempts_per_pr still applies), and every
+ * PR gets a row saying what happened. Running it twice enqueues nothing the second time. `dry` changes nothing.
+ * @param {object} [deps] same injectable deps as pollOnce
+ * @param {{repo?:string, dry?:boolean}} [opts]
+ * @returns {Promise<{dry:boolean, repos:{repo:string, open:number, candidates:number, rows:object[]}[], totals:{enqueued:number, would_enqueue:number, skipped:number, deferred:number, clean:number}, error?:string}>}
+ */
+export async function autofixBackfill(deps = {}, { repo: only = null, dry = false } = {}) {
+  const ctx = await buildCtx(deps);
+  const names = Object.keys(ctx.config.repos || {}).filter((r) => enabledRepoConfig(ctx.config, r));
+  const out = { dry, repos: [], totals: { enqueued: 0, would_enqueue: 0, skipped: 0, deferred: 0, clean: 0 } };
+  if (only && !names.includes(only)) return { ...out, error: `repo ${only} is not enabled in the config` };
+  const state = loadState(ctx.stateDir);
+  for (const repo of only ? [only] : names) {
+    const rc = enabledRepoConfig(ctx.config, repo);
+    const rs = Object.assign(emptyRepoState(), state.repos[repo] || {});
+    state.repos[repo] = rs;
+    const prefixes = rc.reviewer?.branch_prefixes?.length ? rc.reviewer.branch_prefixes : ["claude/"];
+    const rows = [];
+    const stats = { open: 0, candidates: 0 };
+    try {
+      await pollReviewAutofix(ctx, repo, rc, rs, { enqueued: [], skipped: [] }, prefixes, { backfill: true, dry, report: rows, stats });
+    } catch (err) {
+      rows.push({ pr: null, action: null, outcome: "skipped", reason: `error: ${String(err?.message || err).slice(0, 160)}` });
+    }
+    if (!dry) saveState(ctx.stateDir, state);
+    for (const r of rows) if (r.outcome in out.totals) out.totals[r.outcome] += 1;
+    out.repos.push({ repo, ...stats, rows });
+  }
+  return out;
 }
 
 async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {

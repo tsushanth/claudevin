@@ -213,6 +213,39 @@ test("poll and work --once dispatch to their modules", async () => {
   assert.deepEqual(calls, ["router/poll.mjs", "worker/daemon.mjs"]);
 });
 
+test("autofix-backfill passes --repo and --dry through and prints a per-PR summary", async () => {
+  const seen = [];
+  const c = capture({
+    load: async (rel) => {
+      if (rel !== "router/poll.mjs") throw new Error("unexpected " + rel);
+      return {
+        autofixBackfill: async (deps, opts) => {
+          seen.push(opts);
+          return {
+            dry: opts.dry,
+            repos: [{ repo: "o/r", open: 3, candidates: 2, rows: [{ pr: 5, action: "review_findings", outcome: opts.dry ? "would_enqueue" : "enqueued", reason: "review_findings" }, { pr: 6, action: null, outcome: "skipped", reason: "max_attempts_reached" }] }],
+            totals: { enqueued: opts.dry ? 0 : 1, would_enqueue: opts.dry ? 1 : 0, skipped: 1, deferred: 0, clean: 0 },
+          };
+        },
+      };
+    },
+  });
+  assert.equal(await main(["autofix-backfill", "--repo", "o/r", "--dry"], c.io), 0);
+  assert.equal(await main(["autofix-backfill"], c.io), 0);
+  assert.deepEqual(seen, [{ repo: "o/r", dry: true }, { repo: null, dry: false }]);
+  const text = c.out.join("\n");
+  assert.match(text, /dry run, nothing changed/);
+  assert.match(text, /o\/r: 3 open PR\(s\), 2 agent PR\(s\) considered/);
+  assert.match(text, /#5 would_enqueue: review_findings/);
+  assert.match(text, /#6 skipped: max_attempts_reached/);
+  assert.match(text, /summary: would enqueue 1, deferred 0, skipped 1, clean 0/);
+  assert.match(text, /summary: enqueued 1, deferred 0, skipped 1, clean 0/);
+  assert.equal(await main(["autofix-backfill", "--repo", "bad"], c.io), 2);
+  assert.equal(await main(["autofix-backfill", "extra"], c.io), 2);
+  const err = capture({ load: async () => ({ autofixBackfill: async () => ({ error: "repo x/y is not enabled in the config" }) }) });
+  assert.equal(await main(["autofix-backfill", "--repo", "x/y"], err.io), 1);
+});
+
 test("install, uninstall and print-launchd pass the right flag", async () => {
   const seen = [];
   const root = path.join(dir, "fakeroot");

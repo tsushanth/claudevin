@@ -45,7 +45,7 @@ A review that blocks a merge used to end in a human reading it. The intended loo
  caps reached or true contradiction --> surface once to the owner with the reason
 ```
 
-Router side: a follow-up task is created from a PR comment that mentions `@claude` (already supported) or, once implemented, from claudevin's own review (opt-in `review_autofix`, off by default, capped attempts per PR and per day). Findings that only say "could not build or test" are not sent to the model; they need a build, which only a machine with the toolchain can give. Merge policy is never changed by the loop.
+Router side: a follow-up task is created from a PR comment that mentions `@claude` (already supported) or, once implemented, from claudevin's own review (`review_autofix`, on by default and switched off per repo with `enabled:false`, capped attempts per PR and per day; a `hold` label does not stop it, only the merge policy reads that). Findings that only say "could not build or test" are not sent to the model; they need a build, which only a machine with the toolchain can give. Merge policy is never changed by the loop.
 
 Device verification is an optional step run on the machine that has the phone: build a debug variant, install it side by side (never uninstall or clear data), launch, check logcat for crashes, and look at the changed screen. It follows the phone lock protocol in `RESOURCES.md`.
 
