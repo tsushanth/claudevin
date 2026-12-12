@@ -777,7 +777,7 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   const verdict = testedActive ? tested.verdict : verifiedActive ? verified.verdict : lowVerdict;
   const policy = testedActive ? TESTED_POLICY_ID : verifiedActive ? VERIFIED_POLICY_ID : POLICY_ID;
   // Evidence the medium rungs add to their ledger decisions.
-  const rungExtra = testedActive ? { scope: tested.scope.stats } : verifiedActive ? { verification: verified.verification.state, verified_kinds: verified.verification.kinds } : {};
+  const rungExtra = testedActive ? { scope: tested.scope.stats } : verifiedActive ? { verification: verified.verification.state, verified_kinds: verified.verification.kinds, build_settled_record: verified.verification.build_settled === true, forgiven_majors: verified.verdict.forgiven ?? { unverifiable: 0, build_settled: 0 } } : {};
   const record = (decision, extra = {}, as = { verdict, policy }) => {
     const key = `${repo}#${number}@${sha}|${as.policy}|${decision}|${as.verdict.codes.join(",")}`;
     const act = decision === "merge" || decision === "mark_ready";
@@ -903,7 +903,9 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   d.ledger.appendEvent({ type: "pr_merged", repo, pr_number: number, pr_url: pr.html_url, branch: pr.head.ref, merge_sha: res.sha, auto: true });
   actions.push({ repo, pr_number: number, action: "merged", merge_sha: res.sha });
   try {
-    await d.github.commentIssue(repo, number, `${NOTE_MARKER}\nMerged by the release policy ${policy} at head ${sha.slice(0, 10)}. Post-merge checks follow.`, d.ghDeps);
+    const f = verifiedActive ? verdict.forgiven : null;
+    const forgivenLine = f && f.unverifiable + f.build_settled > 0 ? `\nForgiven Major findings: ${f.unverifiable + f.build_settled} (unverifiable: ${f.unverifiable}, build_settled: ${f.build_settled}), against the verification record for this head.` : "";
+    await d.github.commentIssue(repo, number, `${NOTE_MARKER}\nMerged by the release policy ${policy} at head ${sha.slice(0, 10)}. Post-merge checks follow.${forgivenLine}`, d.ghDeps);
   } catch {
     /* the merge already happened; the ledger has it */
   }

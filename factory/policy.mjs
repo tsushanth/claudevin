@@ -363,6 +363,12 @@ export function parseTestsSha(body) {
 /** Where a verification can come from: a real device ("device") or a test run on a machine that can build ("tests"). */
 export const VERIFICATION_KINDS = ["device", "tests"];
 export const VERIFICATION_RESULTS = ["pass", "fail"];
+/**
+ * The line a device runner puts in its record (on its own line) to say the debug APK for exactly this sha was built
+ * with assembleDebug. Together with kind=device it lets the policy forgive Major findings that only a successful build
+ * settles (see isBuildSettledFinding). A kind=tests record counts without it: tests only run on code that built.
+ */
+export const BUILD_SETTLED_RECORD_LINE = "Built with assembleDebug at this sha.";
 const VERIFICATION_RE = /^<!--[ \t]*claudevin:verified[ \t]+sha=([0-9a-fA-F]{40})[ \t]+kind=(device|tests)[ \t]+result=(pass|fail)[ \t]*-->/;
 
 /**
@@ -396,16 +402,18 @@ export function parseVerificationRecord(body) {
  * failed. Records for another sha are stale: a newer push invalidates every earlier record.
  * @param {object[]} comments GitHub issue comments
  * @param {{allowedActors:string[], headSha:string}} opts
- * @returns {{state:'none'|'stale'|'failed'|'valid', head_sha:string|null, kinds:string[], author:string|null}}
+ * `build_settled` is true only for a valid verification where a passing record of the head sha states the build
+ * succeeded: kind=tests, or kind=device with the BUILD_SETTLED_RECORD_LINE on a line of its own after the marker.
+ * @returns {{state:'none'|'stale'|'failed'|'valid', head_sha:string|null, kinds:string[], author:string|null, build_settled:boolean}}
  */
 export function pickVerification(comments, { allowedActors = [], headSha = "" } = {}) {
   const head = String(headSha).toLowerCase();
   const mine = (Array.isArray(comments) ? comments : [])
     .map((c, i) => ({ c, i, rec: allowedActors.includes(c?.user?.login) ? parseVerificationRecord(c?.body) : null }))
     .filter((x) => x.rec);
-  if (!mine.length) return { state: "none", head_sha: null, kinds: [], author: null };
+  if (!mine.length) return { state: "none", head_sha: null, kinds: [], author: null, build_settled: false };
   const current = mine.filter((x) => x.rec.sha === head);
-  if (!current.length) return { state: "stale", head_sha: null, kinds: [], author: null };
+  if (!current.length) return { state: "stale", head_sha: null, kinds: [], author: null, build_settled: false };
   const when = (x) => String(x.c.updated_at || x.c.created_at || "");
   const latest = new Map();
   for (const x of current.sort((a, b) => when(a).localeCompare(when(b)) || a.i - b.i)) latest.set(x.rec.kind, x);
@@ -417,7 +425,14 @@ export function pickVerification(comments, { allowedActors = [], headSha = "" } 
     head_sha: head,
     kinds: last.filter((x) => x.rec.result === (failed ? "fail" : "pass")).map((x) => x.rec.kind),
     author: shown.c.user?.login ?? null,
+    build_settled: !failed && last.some((x) => x.rec.kind === "tests" || recordStatesBuild(x.c.body)),
   };
+}
+
+/** True when a record comment has the build sentence as a whole line after its marker line. */
+function recordStatesBuild(body) {
+  const lines = String(body || "").replace(/\r\n?/g, "\n").trimStart().split("\n").slice(1);
+  return lines.some((l) => l.trim() === BUILD_SETTLED_RECORD_LINE);
 }
 
 const MAX_UNVERIFIABLE_FINDING_CHARS = 400;
@@ -436,6 +451,83 @@ export function unverifiableMajorCount(body, declaredMajors) {
   const majors = extractBlockingFindings(body).filter((f) => f.severity === "major");
   if (!majors.length || majors.length !== declaredMajors) return 0;
   return majors.filter((f) => f.text.length <= MAX_UNVERIFIABLE_FINDING_CHARS && isUnverifiableFinding(f.text)).length;
+}
+
+// ---- build_settled: findings a successful build answers
+
+const MAX_BUILD_SETTLED_FINDING_CHARS = 1000;
+
+// A sentence that says nobody compiled/built it, or that the reviewer could not confirm it.
+const BS_NO_BUILD = [
+  /\b(?:nobody|no\s*one|none)\b[^.\n]{0,40}\b(?:compiled|built|type-?checked|verified)\b/i,
+  /\b(?:never|not|n't|hasn't|haven't|has\s+not|have\s+not)\s+(?:yet\s+)?(?:been\s+)?(?:compiled|built|type-?checked|verified)\b/i,
+  /\bun-?compiled\b/i,
+  /\b(?:could\s+not|couldn't|cannot|can't|unable\s+to)\s+(?:compile|build|confirm|verify|type-?check)\b/i,
+];
+// A sentence that assumes an API, signature or type exists: exactly what the compiler checks.
+const BS_API_NOUN = /\b(?:exists?|signatures?|types?|non-?null|nullable|import(?:s|ed)?|overloads?|parameters?|arguments?|methods?|functions?|class(?:es)?|propert(?:y|ies)|fields?|constructors?|symbols?|members?|API|visib\w*|resolves?)\b/i;
+const BS_ASSUME = [/\bassum(?:es|ed|ing|ption|ptions)\b/i, /\b(?:may|might|could|does|do)(?:\s+not|n't)\s+exist\b/i];
+// A sentence that only tells the reader to build or to check the API.
+const BS_INSTRUCT = [
+  /\b(?:run|execute|check|verify|confirm)\b[^\n]{0,100}\b(?:gradlew|compile\w*|build|assemble\w*|API|signatures?|exists?|types?)\b/i,
+  /\b(?:do\s+not|don't|should\s+not|shouldn't|not)\s+merge\b[^\n]{0,60}\b(?:compiled|built|verified|compiles|builds)\b/i,
+];
+// Anything that is a claim about what the code does when it runs, or touches a sensitive area. One hit keeps the
+// finding blocking. Deliberately broad: a false hit costs one human look, a miss costs a bad merge.
+const BS_BEHAVIOUR = new RegExp(
+  "\\b(?:" +
+    [
+      "crash\\w*", "leak\\w*", "race", "races", "racy", "deadlock\\w*", "wrong\\w*", "incorrect\\w*", "security", "insecure", "vulnerab\\w*",
+      "permission\\w*", "data\\s+loss", "lose", "loses", "lost", "inject\\w*", "token\\w*", "secret\\w*", "password\\w*", "credential\\w*", "api\\s*keys?",
+      "delet\\w*", "remov\\w*", "overwrit\\w*", "overwrote", "corrupt\\w*", "infinite", "loops?", "regress\\w*", "null\\s*pointer\\w*", "NPE", "NullPointerException",
+      "ANR", "runtime", "exceptions?", "stale", "duplicat\\w*", "bugs?", "break", "breaks", "broken", "silently", "drops?", "dropped", "unbounded", "threads?", "concurren\\w*",
+      "synchroni[sz]\\w*", "memory", "battery", "privacy", "PII", "auth\\w*", "login", "payments?", "billing", "purchas\\w*", "charg\\w*", "misleading", "unsafe",
+    ].join("|") +
+    ")\\b",
+  "i",
+);
+
+/**
+ * True when a finding's only point is "this was never compiled / assumes this API, signature or type exists", which a
+ * successful build of exactly this commit answers. Stricter than isUnverifiableFinding (router/autofix.mjs) and
+ * meant only for use next to a verification record that states the build succeeded. EVERY sentence must be a
+ * no-build statement, an API/signature/type assumption, or an instruction to build or check the API; at least one
+ * must be the first or second kind; and no word that claims concrete behaviour (crash, leak, race, wrong result,
+ * security, permission, data loss, injection, token, secret, delete, overwrite, runtime, ...) may appear.
+ * @param {string} text one finding
+ * @returns {boolean}
+ */
+export function isBuildSettledFinding(text) {
+  let t = String(text || "").replace(/\s+/g, " ").trim();
+  if (!t || t.length > MAX_BUILD_SETTLED_FINDING_CHARS) return false;
+  t = t.replace(/^`[^`]+`:\s*/, ""); // the leading "`path/File.kt`:" the reviewer adds
+  t = t.replace(/\b(?:e\.g|i\.e|etc)\./gi, "x");
+  if (BS_BEHAVIOUR.test(t.replace(/\bfail(?:s|ed|ing)?\s+to\s+(?:compile|build|resolve)\b/gi, "x"))) return false;
+  const sentences = t.split(/(?<=[.!?])\s+/).filter(Boolean);
+  if (!sentences.length) return false;
+  let core = false;
+  for (const sentence of sentences) {
+    const noBuild = BS_NO_BUILD.some((re) => re.test(sentence));
+    const assume = BS_ASSUME.some((re) => re.test(sentence)) && BS_API_NOUN.test(sentence);
+    const instruct = BS_INSTRUCT.some((re) => re.test(sentence));
+    if (!noBuild && !assume && !instruct) return false;
+    if (noBuild || assume) core = true;
+  }
+  return core;
+}
+
+/**
+ * How many of a review's Major findings are build_settled (see isBuildSettledFinding) and NOT already counted by
+ * unverifiableMajorCount, so the two classes never double count. Same one-to-one bullet matching rule: when the
+ * "#### Major (n)" count does not match the readable bullets, nothing counts. Blockers never count.
+ * @param {string} body review body
+ * @param {number} declaredMajors
+ * @returns {number}
+ */
+export function buildSettledMajorCount(body, declaredMajors) {
+  const majors = extractBlockingFindings(body).filter((f) => f.severity === "major");
+  if (!majors.length || majors.length !== declaredMajors) return 0;
+  return majors.filter((f) => !(f.text.length <= MAX_UNVERIFIABLE_FINDING_CHARS && isUnverifiableFinding(f.text)) && isBuildSettledFinding(f.text)).length;
 }
 
 /**
@@ -490,6 +582,8 @@ export function pickHarnessReview(reviews, { allowedActors = [], headSha = "" } 
     deterministic_ok: p.deterministic_ok,
     // Only read by the verified rung, and only when a valid verification record exists.
     env_majors: unverifiableMajorCount(r.body, p.majors),
+    // Also only read by the verified rung, and only with a valid record that states the build succeeded.
+    build_majors: buildSettledMajorCount(r.body, p.majors),
   };
 }
 
@@ -576,7 +670,8 @@ export function mayAutoMergeTested(input = {}) {
  * @param {object} input everything mayAutoMerge takes (`testsPassed` is only used to refuse a recorded failure), plus:
  * @param {{state:string, head_sha?:string|null, author?:string|null}|null} input.verification result of pickVerification()
  * @param {{category:string|null}} input.change result of classifyChange()
- * @returns {{ok:boolean, reasons:string[], codes:string[]}}
+ * @returns {{ok:boolean, reasons:string[], codes:string[], forgiven:{unverifiable:number, build_settled:number}}} `forgiven` is
+ *   how many Major findings were forgiven, per class, for the ledger and the merge comment
  */
 export function mayAutoMergeVerified(input = {}) {
   return evaluate(input, "verified");
@@ -588,6 +683,7 @@ function evaluate(input, rung) {
   const medium = tested || verified; // the two medium-risk rungs share the strict gates
   const codes = [];
   const reasons = [];
+  let forgiven = { unverifiable: 0, build_settled: 0 };
   const block = (code, why) => {
     codes.push(code);
     reasons.push(why);
@@ -661,11 +757,26 @@ function evaluate(input, rung) {
         // The medium rungs also treat a missing or non-numeric count as a finding.
         const bad = (n) => (medium ? !Number.isInteger(n) || n > 0 : (n || 0) > 0);
         if (bad(review.blockers)) block("blocker_finding", `the review has ${review.blockers} blocker finding(s)`);
-        // The verified rung forgives Major findings that only say "could not be built or tested", and only against a
-        // valid verification record for this head sha. Blockers are never forgiven.
-        const forgiven = verified && input.verification?.state === "valid" && Number.isInteger(review.env_majors) && review.env_majors > 0 && Number.isInteger(review.majors) ? Math.min(review.env_majors, review.majors) : 0;
-        if (bad(Number.isInteger(review.majors) ? review.majors - forgiven : review.majors)) {
-          block("major_finding", `the review has ${review.majors} major finding(s)${forgiven ? ` (${forgiven} only say the work could not be built or tested)` : ""}`);
+        // The verified rung forgives two classes of Major finding, and only against a valid verification record for this
+        // head sha. "unverifiable": the review environment could not build or test (env_majors). "build_settled": the
+        // finding only doubts that the code compiles or that an API, signature or type exists, which a successful
+        // build answers (build_majors); this class additionally needs the record to state the build succeeded.
+        // Blockers are never forgiven.
+        const recordOk = verified && input.verification?.state === "valid" && Number.isInteger(review.majors);
+        const envForgiven = recordOk && Number.isInteger(review.env_majors) && review.env_majors > 0 ? Math.min(review.env_majors, review.majors) : 0;
+        const buildRecord = recordOk && input.verification.build_settled === true;
+        const buildForgiven = buildRecord && Number.isInteger(review.build_majors) && review.build_majors > 0 ? Math.min(review.build_majors, review.majors - envForgiven) : 0;
+        forgiven = { unverifiable: envForgiven, build_settled: buildForgiven };
+        const forgivenTotal = envForgiven + buildForgiven;
+        if (bad(Number.isInteger(review.majors) ? review.majors - forgivenTotal : review.majors)) {
+          const parts = [];
+          if (envForgiven) parts.push(`${envForgiven} only say the work could not be built or tested`);
+          if (buildForgiven) parts.push(`${buildForgiven} only doubt that it builds, settled by the verified build`);
+          const unsettled = recordOk && !buildRecord && Number.isInteger(review.build_majors) && review.build_majors > 0;
+          block(
+            "major_finding",
+            `the review has ${review.majors} major finding(s)${parts.length ? ` (forgiven: ${parts.join("; ")})` : ""}${unsettled ? ` (${review.build_majors} look settled by a build, but the verification record does not state the build succeeded: it needs the line "${BUILD_SETTLED_RECORD_LINE}" or kind=tests)` : ""}`,
+          );
         }
         if (medium ? review.deterministic_ok !== true : review.deterministic_ok === false) block("review_checks_failed", "a deterministic review check failed");
         if (review.tests_ok === false) block("tests_failed", "the review states the tests are failing");
@@ -693,7 +804,7 @@ function evaluate(input, rung) {
   } catch (err) {
     block("policy_error", `policy evaluation failed: ${String(err?.message || err).slice(0, 120)}`);
   }
-  return { ok: codes.length === 0, reasons, codes };
+  return verified ? { ok: codes.length === 0, reasons, codes, forgiven } : { ok: codes.length === 0, reasons, codes };
 }
 
 /** Hard evidence the tests ran on THIS head and CI (if any) agrees. Anything unknown blocks. */

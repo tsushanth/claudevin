@@ -7,7 +7,7 @@ import { loadConfig } from "../lib/config.mjs";
 import * as ledger from "../lib/ledger.mjs";
 import { releaseTick, breakerFile, evaluateBreaker } from "./release.mjs";
 import { retroFacts } from "./learn.mjs";
-import { PR_BODY_MARKER, TESTS_PASS_MARKER, REVIEW_MARKER, POLICY_ID, TESTED_POLICY_ID, VERIFIED_POLICY_ID, renderVerificationMarker } from "./policy.mjs";
+import { BUILD_SETTLED_RECORD_LINE, PR_BODY_MARKER, TESTS_PASS_MARKER, REVIEW_MARKER, POLICY_ID, TESTED_POLICY_ID, VERIFIED_POLICY_ID, renderVerificationMarker } from "./policy.mjs";
 
 const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
@@ -250,6 +250,62 @@ test("an environmental Major merges with a record and is blocked without one; a 
   await blockedWith({ findings: { Major: [ENV_FINDING, "`Player.kt`: the new seek handler drops the last position on rotation."] } }, "major_finding", "a real Major next to an environmental one");
   await blockedWith({ findings: { Major: ["`Player.kt`: the new seek handler drops the last position on rotation."] } }, "major_finding", "a real Major");
   await blockedWith({ findings: { Blocker: [ENV_FINDING] } }, "blocker_finding", "an environmental Blocker is still a Blocker");
+});
+
+const BUILD_FINDING =
+  "`app/src/Player.kt`: Nobody has compiled this. The diff assumes `QueueManager.contains(id)` and `QueueManager.addToQueue(article)` exist with these exact signatures. It also assumes `currentArticle` is non-null in this scope and has the type `addToQueue` expects. Run `./gradlew :app:compileDebugKotlin` and check QueueManager's API before merging.";
+const builtRecord = (kind = "device") => `${renderVerificationMarker({ sha: SHA, kind, result: "pass" })}\nPixel 8: launched, stayed alive.\n${BUILD_SETTLED_RECORD_LINE}`;
+
+test("a build_settled Major merges against a device record that states the build, with the forgiven count in the ledger and the merge comment", async () => {
+  const s = setup({ findings: { Major: [BUILD_FINDING] }, comments: [rec(builtRecord())] });
+  try {
+    assert.deepEqual((await releaseTick(s.deps)).actions.map((a) => a.action), ["merged"]);
+    const merge = events("release_decision").find((e) => e.decision === "merge");
+    assert.deepEqual(merge.forgiven_majors, { unverifiable: 0, build_settled: 1 });
+    assert.equal(merge.build_settled_record, true);
+    assert.match(s.w.posts.at(-1), /Forgiven Major findings: 1 \(unverifiable: 0, build_settled: 1\)/);
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("a build_settled Major merges against a passing tests record, with or without the sentence", async () => {
+  const s = setup({ findings: { Major: [BUILD_FINDING] }, comments: [rec(record(SHA, "tests"))] });
+  try {
+    assert.deepEqual((await releaseTick(s.deps)).actions.map((a) => a.action), ["merged"]);
+    assert.deepEqual(events("release_decision").find((e) => e.decision === "merge").forgiven_majors, { unverifiable: 0, build_settled: 1 });
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("a build_settled Major still blocks on a device record without the build sentence, with no record, with a stale or failed one", async () => {
+  const findings = { Major: [BUILD_FINDING] };
+  const s = setup({ findings });
+  try {
+    assert.deepEqual((await releaseTick(s.deps)).actions.map((a) => a.action), ["blocked"], "device record without the sentence (today's behaviour)");
+    const blocked = events("release_decision").find((e) => e.decision === "blocked");
+    assert.deepEqual(blocked.codes, ["major_finding"]);
+    assert.match(blocked.reasons.join("\n"), /does not state the build succeeded/);
+    assert.deepEqual(blocked.forgiven_majors, { unverifiable: 0, build_settled: 0 });
+    assert.deepEqual(s.w.merges, []);
+  } finally {
+    s.st.cleanup();
+  }
+  await blockedWith({ findings, comments: [] }, "major_finding", "no record");
+  await blockedWith({ findings, comments: [rec(builtRecord("device").replace(SHA, OTHER))] }, "major_finding", "stale record");
+  await blockedWith({ findings, comments: [rec(`${renderVerificationMarker({ sha: SHA, kind: "device", result: "fail" })}\n${BUILD_SETTLED_RECORD_LINE}`)] }, "major_finding", "failed record");
+  // The sentence from someone who is not an allowed actor proves nothing.
+  await blockedWith({ findings, comments: [rec(record()), rec(builtRecord(), "stranger", "2026-12-12T10:45:00Z")] }, "major_finding", "untrusted sentence");
+});
+
+test("a build_settled-looking Major with a behaviour claim, or next to a real Major, or a Blocker, still blocks even with a built record", async () => {
+  const comments = [rec(builtRecord())];
+  await blockedWith({ findings: { Major: [`${BUILD_FINDING} It can also crash when the queue is empty.`] }, comments }, "major_finding", "behaviour claim");
+  await blockedWith({ findings: { Major: [BUILD_FINDING, "`Player.kt`: the new seek handler drops the last position on rotation."] }, comments }, "major_finding", "real Major next to it");
+  await blockedWith({ findings: { Blocker: [BUILD_FINDING] }, comments }, "blocker_finding", "a Blocker");
+  // A restricted change is still the owner's, whatever the build showed.
+  await blockedWith({ findings: { Major: [BUILD_FINDING] }, comments, pr: { labels: [{ name: "needs-owner" }] } }, "owner_category", "owner category");
 });
 
 test("never merges: high risk, revert PR, hold label, other base, default-branch head, failing or pending check, conflicts, failing worker tests", async () => {
