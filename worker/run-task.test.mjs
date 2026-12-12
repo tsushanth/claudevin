@@ -396,6 +396,54 @@ test("oversight default mode: no label check and no notices for opening a draft 
   assert.equal(readEvents({ type: "action_informed" }).length, 0);
 });
 
+test("the model's sandbox gets the registry hosts and cache dirs by default, and the repo can replace both", async () => {
+  const seen = [];
+  const claude = stubClaude((cwd) => fs.writeFileSync(path.join(cwd, "app.js"), "export const a = 2;\n"));
+  const wrapped = async (opts) => {
+    seen.push({ settings: JSON.parse(fs.readFileSync(opts.settingsPath, "utf8")), allowedTools: opts.allowedTools });
+    return claude(opts);
+  };
+  const first = await runTask(makeTask(), deps({ config: makeConfig({ allowed_bash: undefined }), runClaude: wrapped }));
+  assert.equal(first.outcome, "pr_opened", first.notes);
+  const s = seen[0].settings.sandbox;
+  assert.ok(s.network.allowedDomains.includes("services.gradle.org"));
+  assert.ok(s.network.allowedDomains.includes("registry.npmjs.org"));
+  assert.ok(s.filesystem.allowWrite.includes(path.join(os.homedir(), ".npm")));
+  assert.ok(s.filesystem.allowWrite.includes(path.join(os.homedir(), ".gradle", "caches")));
+  assert.equal(s.filesystem.allowWrite.includes(path.join(os.homedir(), ".ssh")), false);
+  assert.equal(s.allowUnsandboxedCommands, false);
+  assert.equal(s.autoAllowBashIfSandboxed, false);
+  assert.ok(s.filesystem.denyRead.includes(path.join(os.homedir(), ".ssh")));
+  assert.ok(seen[0].allowedTools.includes("Bash(./gradlew:*)"));
+  assert.ok(seen[0].allowedTools.includes("Bash(npm test:*)"));
+
+  // Repo override: no network, no caches, only its own bash list.
+  const cfg = makeConfig({ sandbox: { allowed_hosts: [], write_paths: [] }, allowed_bash: ["make test"] });
+  const second = await runTask(makeTask({ id: "t_20261207T164600_ab13", dedupe_key: "x" }), deps({ config: cfg, runClaude: wrapped }));
+  assert.equal(second.outcome, "pr_opened", second.notes);
+  const o = seen[1].settings.sandbox;
+  assert.deepEqual(o.network.allowedDomains, []);
+  assert.equal(o.filesystem.allowWrite.some((p) => p.startsWith(os.homedir())), false);
+  assert.ok(seen[1].allowedTools.includes("Bash(make test:*)"));
+  assert.equal(seen[1].allowedTools.includes("Bash(./gradlew:*)"), false);
+});
+
+test("the default allowed_bash is Claude Code only: another provider and an explicit empty list get no Bash", async () => {
+  const seen = [];
+  const claude = stubClaude((cwd) => fs.writeFileSync(path.join(cwd, "app.js"), "export const a = 2;\n"));
+  const spy = async (opts) => {
+    seen.push(opts.allowedTools);
+    return claude(opts);
+  };
+  const bash = (tools) => tools.filter((t) => t.startsWith("Bash("));
+  const other = makeConfig({ allowed_bash: undefined });
+  other.llm = { provider: "openai-compatible", base_url: "https://example.invalid/v1", model: "m", api_key_env: "X_KEY" };
+  await runTask(makeTask({ id: "t_20261207T164700_ab14" }), deps({ config: other, runClaude: spy }));
+  assert.deepEqual(bash(seen[0]), [], "unsandboxed provider: no default shell");
+  await runTask(makeTask({ id: "t_20261207T164800_ab15" }), deps({ config: makeConfig({ allowed_bash: [] }), runClaude: spy }));
+  assert.deepEqual(bash(seen[1]), []);
+});
+
 // ---- make-mergeable follow-ups (router review_autofix): spec.merge_default merges the default branch into the PR branch.
 
 async function openPrBranch() {

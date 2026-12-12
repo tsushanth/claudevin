@@ -83,10 +83,42 @@ that merely mentions rate limits does not pause the agent. The failure wording i
 ## Sandbox settings
 
 `buildSettings` produces `sandbox.enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed: false`,
-`allowUnsandboxedCommands: false`, `filesystem.allowWrite` (the worktree plus the worktree git dir, objects,
-refs/heads and logs of the cache), `filesystem.denyRead` and `denyWrite` (`~/.ssh`, `~/.aws`,
-`~/.config/gh`, `~/.claude`, `~/.gnupg`, `~/.netrc`, `~/.mcp.json`), `network.allowedDomains: []`, and
-`permissions.deny` rules for those paths and `**/.env*`.
+`allowUnsandboxedCommands: false`, `filesystem.allowWrite` (the worktree, the worktree git dir, objects,
+refs/heads and logs of the cache, and the package cache directories below), `filesystem.denyRead` and `denyWrite`
+(`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/.gnupg`, `~/.netrc`, `~/.mcp.json`, keychains, `~/.npmrc`,
+`~/.gradle/gradle.properties`, `~/.gradle/init.d`, `~/.cargo/credentials.toml`, `~/.pypirc` and more),
+`network.allowedDomains`, and `permissions.deny` rules for those paths and `**/.env*`.
+
+### Build and test tooling works by default
+
+The model's Bash runs inside that sandbox, so a build tool that needs the network or a cache outside the worktree
+(Gradle most of all) used to be denied, and reviews then said "the agent's Bash calls were blocked". Three defaults
+(`lib/sandbox-defaults.mjs`) fix that without opening anything else. Each applies when the repo does not set its own
+value; an explicit empty list in the repo config means "none" and does not fall back.
+
+| Default | Value | Per-repo override |
+| --- | --- | --- |
+| Network allowlist | `services.gradle.org`, `downloads.gradle.org`, `plugins.gradle.org`, `repo.maven.apache.org`, `repo1.maven.org`, `dl.google.com`, `maven.google.com`, `jitpack.io`, `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`. `github.com` is NOT included; add it where a build downloads release assets from it. | `sandbox.allowed_hosts` (exact host names, no scheme, port or wildcard) |
+| Writable package caches (outside the worktree) | `~/.gradle/{caches,wrapper,daemon,native,notifications,jdks}`, `~/.npm`, `~/.cache/pip`, `~/.cargo/{registry,git}`. The directories must already exist (run the tool once as the worker's user). | `sandbox.write_paths` (`~/...` paths; a path that is, is inside, or contains a secret location is refused at config load) |
+| `allowed_bash` (Claude Code only) | `./gradlew`, `gradle`, `npm test`, `npm run`, `npm ci`, `npm install`, `npx`, `node`, `python -m pytest`, `python3 -m pytest`, `pytest`, `git status`, `git diff`, `git log` | `allowed_bash` |
+
+The `allowed_bash` default applies only when the `implement` provider is Claude Code, whose Bash runs in the OS sandbox. Other providers (see [LLM-AGENT.md](LLM-AGENT.md)) run commands without a sandbox, so they get a shell only from the repo's own list.
+
+Unchanged on purpose: `allowUnsandboxedCommands: false`, `autoAllowBashIfSandboxed: false`, `failIfUnavailable: true`,
+every deny-read location (and the new ones above), writes only in the worktree plus the cache dirs, `git push`,
+`git remote` and `gh` denied for the model whatever the repo says. Not included: `~/.gradle/init.d` and
+`gradle.properties` (a writable init script would run in every later Gradle build), `~/.cargo/credentials.toml`.
+
+```json
+"allowed_bash": ["./gradlew", "npm test"],
+"sandbox": { "allowed_hosts": ["services.gradle.org", "repo.maven.apache.org"], "write_paths": ["~/.gradle/caches"] }
+```
+
+Trade-offs to know about: a writable cache is shared by every run, so a hostile dependency could plant something in
+`~/.gradle/caches` or `~/.npm` that a later run (or your own builds) picks up; and `node`, `npm run`, `npx` and
+`./gradlew` run whatever the repo contains, with network access to the registries above. Set `write_paths: []` and
+`allowed_hosts: []` on a repo you do not trust. These defaults only help on a host that already has the toolchain:
+a Mac mini without an Android SDK, Gradle or adb still cannot build Android; do that on the laptop.
 
 Status: the key names were checked against the settings schema strings inside the installed binary. The
 file was NOT loaded by a real `claude` run (that would have needed a second model call), and it is
@@ -99,6 +131,6 @@ the run instead of running unsandboxed.
 - `setup_commands` and `test_commands` run outside the Claude sandbox, with a scrubbed environment (no
   tokens) but with read access to the operator's home. They execute repo code the model may have edited.
   Only enable repos you trust and keep `test_commands` to your normal test entry points.
-- `allowed_bash` entries such as `node` allow arbitrary code inside the sandbox; keep the list narrow.
+- `allowed_bash` entries such as `node` allow arbitrary code inside the sandbox; the default list includes `node`, `npm run` and `npx`, so narrow it for repos you do not fully trust.
 - Pushing needs working git credentials for `https://github.com/<repo>.git` (for example `gh auth setup-git`).
 - Tests inject `deps` and never call the real model, GitHub or a network.
