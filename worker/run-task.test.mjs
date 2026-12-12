@@ -395,3 +395,107 @@ test("oversight default mode: no label check and no notices for opening a draft 
   assert.equal(res.outcome, "pr_opened");
   assert.equal(readEvents({ type: "action_informed" }).length, 0);
 });
+
+// ---- make-mergeable follow-ups (router review_autofix): spec.merge_default merges the default branch into the PR branch.
+
+async function openPrBranch() {
+  const first = await runTask(makeTask(), deps());
+  assert.equal(first.outcome, "pr_opened", first.notes);
+  return first.branch;
+}
+function advanceMain(files) {
+  const seed = path.join(tmp, "seed");
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(seed, name)), { recursive: true });
+    fs.writeFileSync(path.join(seed, name), text);
+  }
+  git(seed, "add", "-A");
+  git(seed, "commit", "-q", "-m", "main moves on");
+  git(seed, "push", "-q", "origin", "main");
+}
+function mergeTask(branch, over = {}) {
+  return makeTask({
+    id: "t_20261207T170500_ef56",
+    kind: "comment",
+    source: { type: "pr", number: 7, url: `https://github.com/${REPO}/pull/7`, actor: "owner" },
+    spec: { title: "Resolve merge conflicts on PR #7", body: "resolve", pr_number: 7, continue_branch: branch, merge_default: true, autofix: { action: "conflicts" } },
+    ...over,
+  });
+}
+const parents = (ref) => git(remote, "rev-list", "--parents", "-n", "1", ref).split(" ").slice(1);
+
+test("merge_default: a conflict is resolved by the model and pushed as a real merge commit", async () => {
+  const branch = await openPrBranch(); // branch sets app.js a = 2
+  const before = git(remote, "rev-parse", branch);
+  advanceMain({ "app.js": "export const a = 3;\n" });
+  const resolve = stubClaude((cwd) => {
+    const cur = fs.readFileSync(path.join(cwd, "app.js"), "utf8");
+    assert.match(cur, /<<<<<<< /, "the harness left the conflict for the model");
+    fs.writeFileSync(path.join(cwd, "app.js"), "export const a = 5;\n");
+  });
+  const d = deps({ runClaude: resolve });
+  const res = await runTask(mergeTask(branch), d);
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  assert.equal(d.github.calls.pulls.length, 0, "no second PR");
+  const ps = parents(branch);
+  assert.equal(ps.length, 2, "two parents: a merge commit, not a rebase");
+  assert.equal(ps[0], before, "the push is a fast-forward of the old tip");
+  assert.equal(ps[1], git(remote, "rev-parse", "main"));
+  assert.equal(git(remote, "show", `${branch}:app.js`), "export const a = 5;");
+  assert.match(git(remote, "log", "-1", "--format=%s", branch), /^Merge main into claude\//);
+});
+
+test("merge_default: a clean merge needs no edit, and files that only main changed do not trip the deny list or size gate", async () => {
+  const branch = await openPrBranch();
+  advanceMain({ "README.md": "# widgets v2\n", "migrations/001.sql": "select 1;\n".repeat(60) });
+  const d = deps({ runClaude: stubClaude(() => {}) });
+  const res = await runTask(mergeTask(branch), d);
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  assert.equal(parents(branch).length, 2);
+  assert.equal(git(remote, "show", `${branch}:README.md`), "# widgets v2");
+});
+
+test("merge_default: leftover conflict markers are rejected and nothing is pushed", async () => {
+  const branch = await openPrBranch();
+  const before = git(remote, "rev-parse", branch);
+  advanceMain({ "app.js": "export const a = 3;\n" });
+  const d = deps({ runClaude: stubClaude(() => {}) });
+  const res = await runTask(mergeTask(branch), d);
+  assert.equal(res.outcome, "rejected");
+  assert.equal(res.reject_reason, "conflict_markers_left");
+  assert.equal(git(remote, "rev-parse", branch), before);
+});
+
+test("merge_default: NEEDS-HUMAN from the model pushes nothing, writes a ledger event and one note on the PR", async () => {
+  const branch = await openPrBranch();
+  const before = git(remote, "rev-parse", branch);
+  advanceMain({ "app.js": "export const a = 3;\n" });
+  const d = deps({ runClaude: stubClaude(() => {}, { text: "NEEDS-HUMAN: main removes the feature this PR extends @owner" }) });
+  const res = await runTask(mergeTask(branch), d);
+  assert.equal(res.outcome, "no_change");
+  assert.match(res.notes, /needs human/);
+  assert.equal(git(remote, "rev-parse", branch), before);
+  const ev = readEvents({ type: "review_autofix_needs_human" });
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].pr_number, 7);
+  assert.equal(ev[0].action, "conflicts");
+  assert.equal(d.github.calls.comments.length, 1);
+  assert.ok(d.github.calls.comments[0].body.startsWith(`${NOTE_MARKER}\n`));
+  assert.doesNotMatch(d.github.calls.comments[0].body, /@owner/);
+});
+
+test("merge_default: a branch that already contains main is a no_change without a model run", async () => {
+  const branch = await openPrBranch();
+  const claude = stubClaude(() => {});
+  const res = await runTask(mergeTask(branch), deps({ runClaude: claude }));
+  assert.equal(res.outcome, "no_change");
+  assert.match(res.notes, /already contains main/);
+  assert.equal(claude.calls.length, 0);
+});
+
+test("merge_default is ignored without continue_branch (it cannot start a merge on a fresh branch)", async () => {
+  const task = makeTask({ spec: { title: "Fix the add bug", body: "a is wrong", branch_hint: "fix-add-bug", merge_default: true } });
+  const res = await runTask(task, deps());
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  assert.equal(parents(res.branch).length, 1);
+});

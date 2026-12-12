@@ -10,6 +10,9 @@ import path from "node:path";
 import { isoWeekKey, periodKey, shouldRunWeekly } from "./schedules.mjs";
 import { playbookFromLabels } from "../knowledge/playbooks.mjs";
 import { isLightKind } from "../lib/ledger.mjs";
+import { scanForSecrets } from "../lib/guard.mjs";
+import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec } from "./autofix.mjs";
+import { normalizeChecks, parseReviewBody, parseTestsMarker } from "../factory/policy.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
 const AWAITING_LABEL = "awaiting-approval";
@@ -64,7 +67,7 @@ function defaultStateDir() {
 }
 
 function emptyRepoState() {
-  return { since: null, comments_since: null, comments: [], review_comments_since: null, review_comments: [], issues: {},wiki_week: null, schedules: {}, merged: [], closed: [], lessons: [], reviews: {} };
+  return { since: null, comments_since: null, comments: [], review_comments_since: null, review_comments: [], issues: {},wiki_week: null, schedules: {}, merged: [], closed: [], lessons: [], reviews: {}, autofix: {} };
 }
 
 /**
@@ -370,6 +373,229 @@ async function pollReviewComments(ctx, repo, rc, rs, result, prefixes, startedAt
   if (allOk) rs.review_comments_since = new Date(startedAt.getTime() - 60000).toISOString();
 }
 
+/** Labels that mean "a human is holding this PR": the auto-fix loop leaves such PRs alone (same as the release gate). */
+const HOLD_LABELS = ["hold", "do-not-merge"];
+const NOTE_MARKER = "<!-- claudevin:note -->";
+const AUTO_KEY_RE = /^auto(?:fix|conflict):(.+)#(\d+):/;
+
+function autofixState(rs) {
+  const a = (rs.autofix = rs.autofix && typeof rs.autofix === "object" ? rs.autofix : {});
+  if (!a.attempts || typeof a.attempts !== "object") a.attempts = {};
+  for (const k of ["seen", "logged", "mergeable"]) if (!Array.isArray(a[k])) a[k] = [];
+  if (!a.day || typeof a.day !== "object") a.day = { date: null, count: 0 };
+  return a;
+}
+
+async function fetchChecks(ctx, repo, sha) {
+  const flat = (x) => (Array.isArray(x) ? x : x ? [x] : []);
+  const runs = flat(await ctx.api(`repos/${repo}/commits/${sha}/check-runs?per_page=100`)).flatMap((o) => o?.check_runs || []);
+  const status = flat(await ctx.api(`repos/${repo}/commits/${sha}/status?per_page=100`));
+  const seen = new Set();
+  const statuses = [];
+  for (const o of status) {
+    for (const st of o?.statuses || []) {
+      if (seen.has(st.context)) continue;
+      seen.add(st.context);
+      statuses.push(st);
+    }
+  }
+  return normalizeChecks({ check_runs: runs, statuses });
+}
+
+/**
+ * Make-mergeable loop (opt-in, repo config review_autofix; docs/ROUTER.md "Review auto-fix"). For each open agent PR
+ * it enqueues at most ONE follow-up `comment` task per situation that continues the PR branch:
+ *   conflicts       the PR conflicts with the default branch (merge the default branch in; dedupe autoconflict:<repo>#<n>:<base sha>)
+ *   review_findings the latest claudevin review is for the current head sha and has Blocker/Major findings (autofix:<repo>#<n>:<head sha>)
+ *   failing_checks  CI checks failed on the head sha, or the worker's own tests failed (bundled into the autofix task)
+ * It never merges, marks ready, approves or labels anything. Caps: max_attempts_per_pr (ever, all actions together)
+ * and max_per_day (UTC day, per repo). After a fix is pushed the existing review flow reviews the new head sha, and
+ * the loop looks again; it ends when the PR is clean or a cap is hit (one note is then posted on the PR).
+ */
+async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes) {
+  const cfg = rc.review_autofix;
+  if (!cfg?.enabled) return;
+  const { github, ghDeps, ledger } = ctx;
+  const a = autofixState(rs);
+  const today = ctx.now().toISOString().slice(0, 10);
+  if (a.day.date !== today) a.day = { date: today, count: 0 };
+  const log = (type, pr, sha, extra) => ledger.appendEvent({ type, repo, pr_number: pr, head_sha: sha, ...extra });
+  const wants = (action) => cfg.actions.includes(action);
+  const once = (key) => {
+    if (a.logged.includes(key)) return false;
+    remember(a.logged, key);
+    return true;
+  };
+
+  const open = await github.listPulls(repo, { state: "open" }, ghDeps);
+  const candidates = (open || []).filter((pr) => pr.head?.sha && pr.head?.repo?.full_name === repo && isAllowed(pr.user?.login, rc.allowed_actors) && (!cfg.only_agent_branches || agentBranch(pr.head?.ref, prefixes)));
+  if (!candidates.length) return;
+
+  // A PR with a fix already queued or running is left alone, whatever the action, so two fixes never race.
+  const busy = new Set();
+  for (const t of await ctx.queue.list({ status: ["queued", "running"], repo })) {
+    const m = AUTO_KEY_RE.exec(String(t.dedupe_key || ""));
+    if (m) busy.add(Number(m[2]));
+  }
+  let baseSha;
+  const getBaseSha = async () => {
+    if (baseSha === undefined) {
+      try {
+        const ref = await ctx.api(`repos/${repo}/git/ref/heads/${rc.default_branch}`);
+        baseSha = String((Array.isArray(ref) ? ref[0] : ref)?.object?.sha || "") || null;
+      } catch {
+        baseSha = null;
+      }
+    }
+    return baseSha;
+  };
+
+  // One gated attempt: caps, secret scan, enqueue, counters, ledger. Returns "enqueued" | "skipped" | "deferred".
+  const attempt = async ({ pr, action, dedupe, seenKey, spec, extra = {} }) => {
+    const n = pr.number;
+    const sha = pr.head.sha;
+    const done = (type, reason, more = {}) => {
+      remember(a.seen, seenKey);
+      log(type, n, sha, { action, reason, ...more });
+    };
+    const attempts = Number(a.attempts[n]) || 0;
+    if (attempts >= cfg.max_attempts_per_pr) {
+      done("review_autofix_skipped", "max_attempts_reached", { attempts, max: cfg.max_attempts_per_pr });
+      if (once(`exhausted:${n}`)) {
+        log("review_autofix_needs_human", n, sha, { action, reason: "max_attempts_reached", attempts });
+        try {
+          await github.commentIssue(repo, n, `${NOTE_MARKER}\nReview auto-fix stopped on this pull request: ${attempts} attempt(s) were made and the cap (${cfg.max_attempts_per_pr}) is reached, but it is still not clean (${action.replace("_", " ")}). A human needs to look at it.`, ghDeps);
+        } catch {
+          // the ledger event is the record
+        }
+      }
+      return "skipped";
+    }
+    if (a.day.count >= cfg.max_per_day) {
+      if (once(`limit:${today}:${seenKey}`)) log("review_autofix_skipped", n, sha, { action, reason: "max_per_day_reached", max: cfg.max_per_day });
+      return "deferred"; // not marked as seen: retried after the UTC day rolls over
+    }
+    if (scanForSecrets(spec.body).length) {
+      done("review_autofix_skipped", "secret_in_findings");
+      return "skipped";
+    }
+    const out = await tryEnqueue(
+      ctx,
+      result,
+      {
+        kind: "comment",
+        repo,
+        priority: PRIORITY.comment,
+        dedupe_key: dedupe,
+        source: { type: "pr", number: n, url: pr.html_url, actor: pr.user.login },
+        spec: { title: spec.title, body: spec.body, branch_hint: pr.head.ref, continue_branch: pr.head.ref, pr_number: n, head_sha: sha, autofix: { action }, ...extra },
+      },
+      { repo, number: n },
+    );
+    if (!out.handled) return "deferred"; // quota or daily cap: retried next poll
+    remember(a.seen, seenKey);
+    if (!out.task) return "skipped"; // the queue already had this exact task
+    a.attempts[n] = attempts + 1;
+    a.day.count += 1;
+    const keys = Object.keys(a.attempts);
+    for (const k of keys.slice(0, Math.max(0, keys.length - MAX_TRACKED))) delete a.attempts[k];
+    log("review_autofix_enqueued", n, sha, { action, reason: action, task_id: out.task.id, attempt: attempts + 1, max_attempts: cfg.max_attempts_per_pr });
+    return "enqueued";
+  };
+
+  for (const pr of candidates) {
+    const n = pr.number;
+    const sha = pr.head.sha;
+    if (busy.has(n)) continue;
+    const labels = (pr.labels || []).map((l) => String(typeof l === "string" ? l : l?.name).toLowerCase());
+    if (labels.some((l) => HOLD_LABELS.includes(l))) {
+      if (once(`hold:${n}:${sha}`)) log("review_autofix_skipped", n, sha, { reason: "hold_label" });
+      continue;
+    }
+    if (!agentBranch(pr.head.ref, ["claude/"])) {
+      if (once(`branch:${n}:${sha}`)) log("review_autofix_skipped", n, sha, { reason: "branch_not_continuable", branch: pr.head.ref });
+      continue;
+    }
+
+    // 1. Conflicts with the default branch. Done first: a merge changes the head, so findings are judged after it.
+    let conflicting = false;
+    if (wants("conflicts")) {
+      const base = await getBaseSha();
+      if (base) {
+        const mkey = `${n}:${sha}:${base}`;
+        if (!a.mergeable.includes(mkey)) {
+          const full = await github.getPull(repo, n, ghDeps);
+          if (full?.mergeable === null || full?.mergeable === undefined) continue; // GitHub has not computed it yet
+          if (full.mergeable === false) {
+            conflicting = true;
+            const ckey = `c:${n}:${base}`;
+            if (!a.seen.includes(ckey)) {
+              const spec = buildConflictSpec({ number: n, defaultBranch: rc.default_branch });
+              await attempt({ pr, action: "conflicts", dedupe: `autoconflict:${repo}#${n}:${base}`, seenKey: ckey, spec, extra: { merge_default: true } });
+            }
+            continue;
+          }
+          remember(a.mergeable, mkey);
+        }
+      }
+    }
+
+    // 2. Review findings and failing checks on this head, in one attempt.
+    const sKey = `${n}:${sha}`;
+    if (a.seen.includes(sKey)) continue;
+    let blocking = [];
+    let review = null;
+    if (rc.reviewer?.enabled) {
+      // Only a review posted by an allowed login counts: anyone can paste the marker into a review comment.
+      const reviews = await github.listReviews(repo, n, ghDeps);
+      const marked = (reviews || []).filter((r) => typeof r.body === "string" && r.body.includes(REVIEW_MARKER) && isAllowed(r.user?.login, rc.allowed_actors));
+      review = marked[marked.length - 1] || null;
+      if (!review || review.commit_id !== sha) continue; // not reviewed at this head yet; look again next poll
+      blocking = wants("review_findings") ? extractBlockingFindings(review.body) : [];
+    }
+    const actionable = blocking.filter((f) => !isUnverifiableFinding(f.text));
+    const unverifiableOnly = blocking.length > 0 && !actionable.length;
+
+    let failingChecks = [];
+    let pendingChecks = false;
+    let testsFailed = false;
+    if (wants("failing_checks")) {
+      let checks = null;
+      try {
+        checks = await fetchChecks(ctx, repo, sha);
+      } catch {
+        checks = null; // unreadable: try again next poll
+      }
+      if (checks === null) continue;
+      failingChecks = checks.filter((c) => c.state === "failure").map((c) => c.name);
+      pendingChecks = checks.some((c) => c.state === "pending");
+      // The worker's own "tests failing" statement lives in the PR body, which a follow-up push does not rewrite.
+      // It is only trusted before the first fix attempt; after that only live CI results on the head count.
+      if (!(Number(a.attempts[n]) > 0)) {
+        const stated = review ? parseReviewBody(review.body).tests_ok === false : false;
+        testsFailed = stated || parseTestsMarker(pr.body) === false;
+      }
+    }
+
+    if (actionable.length || failingChecks.length || testsFailed) {
+      const spec = buildAutofixSpec({ number: n, sha, findings: actionable, failingChecks, testsFailed });
+      await attempt({ pr, action: actionable.length ? "review_findings" : "failing_checks", dedupe: `autofix:${repo}#${n}:${sha}`, seenKey: sKey, spec });
+      continue;
+    }
+    if (unverifiableOnly) {
+      remember(a.seen, sKey);
+      log("review_autofix_skipped", n, sha, { action: "review_findings", reason: "only_unverifiable_findings", findings: blocking.length });
+      continue;
+    }
+    if (pendingChecks) continue; // wait for CI to finish before calling the PR clean
+    // Clean: no conflict, a current review without blocking findings, no failing checks. The loop ends here.
+    remember(a.seen, sKey);
+    if (review && rc.device_verify?.enabled && !conflicting) {
+      log("device_verify_requested", n, sha, { branch: pr.head.ref, command: rc.device_verify.command });
+    }
+  }
+}
+
 async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
   const { github, ghDeps, ledger } = ctx;
   const sinceMs = Date.parse(rs.since || "") || startedAt.getTime() - 7 * DAY_MS;
@@ -536,6 +762,7 @@ export async function pollOnce(deps = {}) {
       await pollIssues(ctx, repo, rc, rs, result);
       await pollComments(ctx, repo, rc, rs, result, prefixes, startedAt);
       await pollReviewComments(ctx, repo, rc, rs, result, prefixes, startedAt);
+      await pollReviewAutofix(ctx, repo, rc, rs, result, prefixes);
       await pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt);
       await pollWiki(ctx, repo, rc, rs, result, startedAt);
       await pollSchedules(ctx, repo, rc, rs, result, startedAt);

@@ -227,3 +227,10 @@ areas always wait. Raising autonomy is a config edit by a human; no code does it
 
 The factory never edits `config/repos.json`, never changes its own guardrails, allowlists, deny paths or
 autonomy level, never pushes to the default branch, never force-pushes, never merges a high risk PR, never merges a medium risk PR unless the repo opted in to `auto_merge_tested`, never merges a revert PR, and never approves a review (reviews are COMMENT only).
+
+## Review auto-fix does not change any of this
+
+The optional `review_autofix` loop ([ROUTER.md](ROUTER.md#review-auto-fix-opt-in-make-mergeable-loop)) only enqueues
+follow-up tasks that push commits to an existing agent PR branch. It never merges, marks a PR ready, approves, requests
+changes, applies a label or edits the autonomy level. Every gate above still runs against the PR's new head sha, with
+a fresh review; a fixed PR is merged only if it passes them, exactly like any other.

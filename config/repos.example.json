@@ -13,7 +13,8 @@
       "deny_paths": [".github/", "**/.env*", "**/*.pem", "**/*.key", "wrangler.toml", "migrations/"],
       "max_diff_lines": 150,
       "wiki": { "enabled": true, "cron": "weekly" },
-      "reviewer": { "enabled": true, "branch_prefixes": ["claude/"] }
+      "reviewer": { "enabled": true, "branch_prefixes": ["claude/"] },
+      "review_autofix": { "enabled": false, "max_attempts_per_pr": 2, "max_per_day": 10, "only_agent_branches": true }
     }
   }
 }
