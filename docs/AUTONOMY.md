@@ -1,12 +1,13 @@
 # Autonomy
 
-Per repo, `autonomy` is one of three strings. Any other value is a config error. Each level includes the one above it.
+Per repo, `autonomy` is one of four strings. Any other value is a config error. `auto_merge_low_risk` is the base rung; `auto_merge_tested` and `auto_merge_verified` each add a different, stricter rung for medium-risk PRs on top of it. They are siblings: a repo picks one, and one does not include the other.
 
 | Value | Meaning |
 | --- | --- |
 | `draft_only` (default) | Nothing merges without a human. The factory only records decisions and posts notes. |
 | `auto_merge_low_risk` | The harness merges only PRs that pass every gate in `factory/policy.mjs`. |
 | `auto_merge_tested` | Everything `auto_merge_low_risk` does, plus a second, much stricter rung for MEDIUM-risk PRs that come with hard test evidence. See [The tested rung](#the-tested-rung-auto_merge_tested). |
+| `auto_merge_verified` | Everything `auto_merge_low_risk` does, plus a rung for MEDIUM-risk PRs that carry a verification record posted by a machine that can build and test (a phone, an Android toolchain). See [The verified rung](#the-verified-rung-auto_merge_verified). |
 
 Everything defaults to doing nothing. A repo that never sets `autonomy` never has a PR merged,
 marked ready, reverted or deployed by this code.
@@ -50,7 +51,7 @@ what you would have merged yourself.
 | `checks_unavailable`, `checks_failing`, `checks_pending` | every check on the head sha succeeded (skipped and neutral count as passing) |
 | `no_tests_evidence` | with no checks at all, the worker marker `<!-- claudevin:tests=pass -->` must be present |
 
-(`autonomy_draft_only` also accepts `auto_merge_tested`, which includes this rung.)
+(`autonomy_draft_only` also accepts `auto_merge_tested` and `auto_merge_verified`, which include this rung.)
 
 `require_reviewer_clean: false` relaxes only the findings gates (`review_incomplete` through
 `tests_failed`). A current review by an allowed actor is still required.
@@ -165,6 +166,107 @@ Enable only after reading those decisions for a while, one repo at a time:
 The worker must be the version that writes the `tests-sha` marker, or no PR can qualify. Pushes added to an existing PR
 branch do not refresh the marker, so such a PR stays blocked until a human merges it.
 
+## The verified rung (`auto_merge_verified`)
+
+Why it exists: the host that runs the router, worker and release policy (a Mac mini that is always on) cannot build an
+Android app or run it on a phone, and a laptop that can may be asleep. A PR should not wait for a person where the person
+cannot give anything the machines cannot: the only reason to wait is `draft_only`. So the machine that CAN verify
+attaches a **verification record** to the PR, and the policy on the always-on host does the merging. A person is still
+needed for what only a person can decide (the owner-category floor below).
+
+It is off everywhere by default and opt-in per repo by config only (`"autonomy": "auto_merge_verified"`). A repo on any
+other level never reads a verification record, and nothing here ever raises a repo to this level.
+
+Policy id `auto_merge_verified/v1`. Low-risk PRs still use the low rung (with its own policy id); high-risk PRs never
+auto-merge; a medium-risk PR is routed to this rung. `mayAutoMergeVerified` is a pure function; every failing gate adds a
+code and a reason, and anything unknown or missing blocks. This level does not also run the tested rung or its dry run.
+
+### The verification record
+
+A PR comment that STARTS with this marker line, followed by free text:
+
+```
+<!-- claudevin:verified sha=<full 40 character head sha> kind=<device|tests> result=<pass|fail> -->
+Pixel 8, Android 15: install, sign-in, record, playback and export all ok.
+```
+
+- `kind=device`: the change ran on a real device. `kind=tests`: the repo's build and tests ran on a machine that can.
+- The marker alone is never trusted. The comment must be written by an actor in the repo's `allowed_actors`, the same
+  trust rule the review marker uses; a marker pasted by anyone else is ignored. A marker that is not the first thing in the
+  comment (quoted, or in the middle of text) is not a record.
+- It only counts when `sha` equals the PR's CURRENT head sha. A newer push invalidates every earlier record.
+- Per `kind`, the newest record for the head sha wins (by comment time): a later `pass` answers an earlier `fail`, a later
+  `fail` beats an earlier `pass`. If the latest record of any kind is `fail`, the verification has failed.
+
+### Gates (all of them, in addition to every non-risk gate of the low rung)
+
+| Code(s) | Gate |
+| --- | --- |
+| `autonomy_not_verified`, `breaker_tripped` | repo autonomy is `auto_merge_verified` and the breaker is not tripped |
+| `risk_not_medium` | `classifyRisk` returned `medium`. High risk never merges here (it is handled, and refused, by the low rung as `risk_not_low`) |
+| `revert_pr`, `hold_label`, `branch_prefix`, `base_branch_mismatch`, `fork_pr`, `author_not_allowed`, `pr_not_open`, `changes_requested` | same as the low rung: revert PRs never, held PRs never, the head is an agent branch and never the default branch, same-repo author in `allowed_actors` |
+| `revert_disabled` | `release.revert_on_failure` is true (also a config error at load time, see below) |
+| `no_verification` | no verification record by an allowed actor exists (also: the comments could not be read) |
+| `stale_verification` | records exist, but none for the current head sha |
+| `verification_failed` | the latest record of some kind for the current head sha says `result=fail` |
+| `no_review`, `stale_review`, `review_author_not_allowed`, `review_incomplete`, `review_checks_failed`, `tests_failed` | a harness review by an allowed actor exists for the current head sha, includes the model review, passed its deterministic checks and does not say the tests fail. `require_reviewer_clean: false` is ignored on this rung, and a missing count counts as a finding |
+| `blocker_finding` | zero Blocker findings, always. A Blocker is never forgiven, even one that only says "could not build" |
+| `major_finding` | zero Major findings, EXCEPT Majors that only say the work could not be built or tested, which are forgiven only while a valid record exists (see below) |
+| `checks_unavailable`, `checks_failing`, `checks_pending` | checks are readable, none failing, none still running. Skipped and neutral checks pass. No checks at all is fine: the record is the evidence |
+| `tests_marker_failed` | the worker did not record failing tests (the worker's passing marker is not required here) |
+| `not_mergeable` | GitHub says `mergeable: true` (not "unknown") |
+| `recently_updated`, `clock_unknown` | nothing changed on the PR in the last 10 minutes. A record comment is activity, so a merge follows the record by at least 10 minutes |
+| `owner_category` | `classifyChange` says the PR is an ordinary change: it does not touch the factory itself, a restricted area (store listing, pricing, billing, permissions, privacy, dependencies, auth) or carry a needs-owner label. A person decides those, whatever a device showed |
+
+Forgivable Majors: the same conservative text heuristic the review auto-fix loop uses (`isUnverifiableFinding` in
+`router/autofix.mjs`: "nothing was compiled or tested", "could not build", "the sandbox blocked the shell") and one more
+rule on top: a bullet longer than 400 characters never counts (a real defect can sit next to the disclaimer), and when the
+`#### Major (n)` count does not match the bullets that could be read, nothing counts. Anything else Major blocks.
+
+There is deliberately no size cap, sensitive-path scope check, PR age cap, test-in-the-diff rule or one-a-day cap: the
+medium risk class already bounds the size (above 3x the low-risk line cap is high risk), the owner-category floor covers
+the areas that need a person, and the record covers what the tested rung gets from the worker's marker. The one failure
+that does cost something is stricter, like the tested rung: ONE verified merge that fails its post-merge check or is
+reverted in 7 days trips the breaker.
+
+### Post-merge, breaker, revert and deploys
+
+A `release.post_merge_check` is optional for this rung; if configured it runs on the merge commit exactly as for the other
+rungs. `release.revert_on_failure` must be true: a failed post-merge check opens a draft revert PR (never merged by the
+harness). The breaker threshold is ONE for verified merges (they also count toward the usual two). The harness never runs
+`deploy_command` after a verified medium-risk merge (it records `deploy_not_for_medium_risk`); a human ships it. Oversight
+is unchanged: with the default `approve_key_actions` the merge still waits for `/approve`.
+
+### How a verifier attaches a record
+
+Run this on the machine that did the verification (the one with the phone or toolchain), AFTER it finished, signed in to
+`gh` as a user in the repo's `allowed_actors`:
+
+```
+node bin/verify-record.mjs <owner/repo> <pr> <device|tests> <pass|fail> "<note>" --sha <head sha you tested>
+```
+
+It reads the PR's current head sha and posts the comment above. Pass `--sha` with the commit you actually tested: without
+it the record binds to whatever the head is at posting time, so a push between your test and the post would be recorded as
+verified. With it the script refuses (exit 1) if the head moved. The script needs no claudevin config, never merges,
+labels or approves, and cleans the note (no HTML comments, mentions or control characters). The same comment by hand:
+
+```
+gh pr comment 123 --repo owner/name --body $'<!-- claudevin:verified sha=0123456789abcdef0123456789abcdef01234567 kind=device result=pass -->\nPixel 8: ok'
+```
+
+### How to enable
+
+```
+"autonomy": "auto_merge_verified",
+"release": { "revert_on_failure": true, "post_merge_check": [["npm", "test"]] }
+```
+
+Config validation refuses the level at load time unless `release.revert_on_failure` is true (it defaults to true). Decisions
+are written to the ledger as `release_decision` with `policy: "auto_merge_verified/v1"`, plus `verification` (`none`,
+`stale`, `failed`, `valid`) and `verified_kinds`. The weekly retro and self-improve block counts ignore them, like the
+tested rung's.
+
 ## What auto_merge_low_risk does
 
 Per repo and tick, at most one PR is handled:
@@ -226,7 +328,7 @@ areas always wait. Raising autonomy is a config edit by a human; no code does it
 ## Never
 
 The factory never edits `config/repos.json`, never changes its own guardrails, allowlists, deny paths or
-autonomy level, never pushes to the default branch, never force-pushes, never merges a high risk PR, never merges a medium risk PR unless the repo opted in to `auto_merge_tested`, never merges a revert PR, and never approves a review (reviews are COMMENT only).
+autonomy level, never pushes to the default branch, never force-pushes, never merges a high risk PR, never merges a medium risk PR unless the repo opted in to `auto_merge_tested` or `auto_merge_verified` (and then only on that rung's evidence), never merges a revert PR, and never approves a review (reviews are COMMENT only).
 
 ## Review auto-fix does not change any of this
 

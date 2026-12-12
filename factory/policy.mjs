@@ -4,14 +4,19 @@
 // so a single failing gate is enough to block and the reasons are complete.
 import { checkPaths } from "../lib/guard.mjs";
 import { restrictedAreas } from "./scouts/ideas.mjs";
-import { TESTED_DEFAULTS, testedRungProblems } from "../lib/config.mjs";
+import { TESTED_DEFAULTS, testedRungProblems, verifiedRungProblems } from "../lib/config.mjs";
+import { extractBlockingFindings, isUnverifiableFinding } from "../router/autofix.mjs";
 
 /** Identifier written into notes and ledger events so a decision can be traced to a policy version. */
 export const POLICY_ID = "auto_merge_low_risk/v1";
 /** Policy id of the medium-risk rung (autonomy "auto_merge_tested"). Written on every decision it makes, dry runs included. */
 export const TESTED_POLICY_ID = "auto_merge_tested/v1";
-/** Autonomy levels at which the harness acts on the low-risk rung (the tested level includes it). */
-export const LOW_RUNG_LEVELS = ["auto_merge_low_risk", "auto_merge_tested"];
+/** Policy id of the verified rung (autonomy "auto_merge_verified"): medium risk, merged on a verification record. */
+export const VERIFIED_POLICY_ID = "auto_merge_verified/v1";
+/** Policy ids of the two medium-risk rungs: both trip the circuit breaker on ONE failure and never deploy. */
+export const MEDIUM_POLICY_IDS = [TESTED_POLICY_ID, VERIFIED_POLICY_ID];
+/** Autonomy levels at which the harness acts on the low-risk rung (the tested and verified levels include it). */
+export const LOW_RUNG_LEVELS = ["auto_merge_low_risk", "auto_merge_tested", "auto_merge_verified"];
 /** First line of every PR body the worker writes; the tests marker is only trusted next to it. */
 export const PR_BODY_MARKER = "<!-- claudevin:pr -->";
 export const TESTS_PASS_MARKER = "<!-- claudevin:tests=pass -->";
@@ -353,6 +358,86 @@ export function parseTestsSha(body) {
   return all.length && all.every((x) => x === all[0]) ? all[0] : null;
 }
 
+// ------------------------------------------------------------------ the verified rung: verification records
+
+/** Where a verification can come from: a real device ("device") or a test run on a machine that can build ("tests"). */
+export const VERIFICATION_KINDS = ["device", "tests"];
+export const VERIFICATION_RESULTS = ["pass", "fail"];
+const VERIFICATION_RE = /^<!--[ \t]*claudevin:verified[ \t]+sha=([0-9a-fA-F]{40})[ \t]+kind=(device|tests)[ \t]+result=(pass|fail)[ \t]*-->/;
+
+/**
+ * The exact marker line a verifier puts first in its PR comment.
+ * @param {{sha:string, kind:'device'|'tests', result:'pass'|'fail'}} input
+ * @returns {string}
+ */
+export function renderVerificationMarker({ sha, kind, result }) {
+  if (!/^[0-9a-f]{40}$/i.test(String(sha))) throw new Error("a verification record needs the full 40 character head sha");
+  if (!VERIFICATION_KINDS.includes(kind)) throw new Error(`kind must be one of: ${VERIFICATION_KINDS.join(", ")}`);
+  if (!VERIFICATION_RESULTS.includes(result)) throw new Error(`result must be one of: ${VERIFICATION_RESULTS.join(", ")}`);
+  return `<!-- claudevin:verified sha=${String(sha).toLowerCase()} kind=${kind} result=${result} -->`;
+}
+
+/**
+ * Read a verification record from a comment body. The marker must open the comment (free text follows it), so a
+ * marker quoted in the middle of someone's text is not a record. The marker alone proves nothing: pickVerification
+ * also checks who wrote the comment.
+ * @param {string} body
+ * @returns {{sha:string, kind:'device'|'tests', result:'pass'|'fail'}|null}
+ */
+export function parseVerificationRecord(body) {
+  const m = VERIFICATION_RE.exec(String(body || "").replace(/\r\n?/g, "\n").trimStart());
+  return m ? { sha: m[1].toLowerCase(), kind: m[2], result: m[3] } : null;
+}
+
+/**
+ * Decide what the PR's comments say about the CURRENT head sha. Only comments by an allowed actor count (anyone can
+ * paste the marker). Per kind the newest record for the head wins, so a later fail beats an earlier pass and a later
+ * pass answers an earlier fail of the same kind; any kind whose latest record fails makes the whole verification
+ * failed. Records for another sha are stale: a newer push invalidates every earlier record.
+ * @param {object[]} comments GitHub issue comments
+ * @param {{allowedActors:string[], headSha:string}} opts
+ * @returns {{state:'none'|'stale'|'failed'|'valid', head_sha:string|null, kinds:string[], author:string|null}}
+ */
+export function pickVerification(comments, { allowedActors = [], headSha = "" } = {}) {
+  const head = String(headSha).toLowerCase();
+  const mine = (Array.isArray(comments) ? comments : [])
+    .map((c, i) => ({ c, i, rec: allowedActors.includes(c?.user?.login) ? parseVerificationRecord(c?.body) : null }))
+    .filter((x) => x.rec);
+  if (!mine.length) return { state: "none", head_sha: null, kinds: [], author: null };
+  const current = mine.filter((x) => x.rec.sha === head);
+  if (!current.length) return { state: "stale", head_sha: null, kinds: [], author: null };
+  const when = (x) => String(x.c.updated_at || x.c.created_at || "");
+  const latest = new Map();
+  for (const x of current.sort((a, b) => when(a).localeCompare(when(b)) || a.i - b.i)) latest.set(x.rec.kind, x);
+  const last = [...latest.values()];
+  const failed = last.find((x) => x.rec.result === "fail");
+  const shown = failed || last.at(-1);
+  return {
+    state: failed ? "failed" : "valid",
+    head_sha: head,
+    kinds: last.filter((x) => x.rec.result === (failed ? "fail" : "pass")).map((x) => x.rec.kind),
+    author: shown.c.user?.login ?? null,
+  };
+}
+
+const MAX_UNVERIFIABLE_FINDING_CHARS = 400;
+
+/**
+ * How many of a review's Major findings only say the work could not be built or tested (the review environment had
+ * no toolchain), which a verification record answers. Reuses the router's conservative heuristic
+ * (router/autofix.mjs isUnverifiableFinding) and is stricter on top: a long bullet may carry a real defect next to
+ * the disclaimer, so it never counts, and when the bullets cannot be matched one to one with the declared Major
+ * count nothing counts. Blockers are never discounted.
+ * @param {string} body review body
+ * @param {number} declaredMajors the "#### Major (n)" count
+ * @returns {number}
+ */
+export function unverifiableMajorCount(body, declaredMajors) {
+  const majors = extractBlockingFindings(body).filter((f) => f.severity === "major");
+  if (!majors.length || majors.length !== declaredMajors) return 0;
+  return majors.filter((f) => f.text.length <= MAX_UNVERIFIABLE_FINDING_CHARS && isUnverifiableFinding(f.text)).length;
+}
+
 /**
  * Parse the body written by knowledge/reviewer.mjs renderReview().
  * @param {string} body
@@ -403,6 +488,8 @@ export function pickHarnessReview(reviews, { allowedActors = [], headSha = "" } 
     majors: p.majors,
     tests_ok: p.tests_ok,
     deterministic_ok: p.deterministic_ok,
+    // Only read by the verified rung, and only when a valid verification record exists.
+    env_majors: unverifiableMajorCount(r.body, p.majors),
   };
 }
 
@@ -482,8 +569,23 @@ export function mayAutoMergeTested(input = {}) {
   return evaluate(input, "tested");
 }
 
+/**
+ * The verified rung (autonomy "auto_merge_verified"). Same pure shape as mayAutoMergeTested, but the hard evidence is a
+ * verification record posted by a machine that can build and test (a phone, an Android toolchain) instead of the
+ * worker's own marker: see docs/AUTONOMY.md "The verified rung". Medium risk only. Extra input:
+ * @param {object} input everything mayAutoMerge takes (`testsPassed` is only used to refuse a recorded failure), plus:
+ * @param {{state:string, head_sha?:string|null, author?:string|null}|null} input.verification result of pickVerification()
+ * @param {{category:string|null}} input.change result of classifyChange()
+ * @returns {{ok:boolean, reasons:string[], codes:string[]}}
+ */
+export function mayAutoMergeVerified(input = {}) {
+  return evaluate(input, "verified");
+}
+
 function evaluate(input, rung) {
   const tested = rung === "tested";
+  const verified = rung === "verified";
+  const medium = tested || verified; // the two medium-risk rungs share the strict gates
   const codes = [];
   const reasons = [];
   const block = (code, why) => {
@@ -497,6 +599,8 @@ function evaluate(input, rung) {
 
     if (tested) {
       if (repoCfg?.autonomy !== "auto_merge_tested") block("autonomy_not_tested", `autonomy is ${JSON.stringify(repoCfg?.autonomy ?? null)}, not "auto_merge_tested"`);
+    } else if (verified) {
+      if (repoCfg?.autonomy !== "auto_merge_verified") block("autonomy_not_verified", `autonomy is ${JSON.stringify(repoCfg?.autonomy ?? null)}, not "auto_merge_verified"`);
     } else if (!LOW_RUNG_LEVELS.includes(repoCfg?.autonomy)) {
       block("autonomy_draft_only", `autonomy is ${JSON.stringify(repoCfg?.autonomy ?? null)}, not "auto_merge_low_risk"`);
     }
@@ -526,9 +630,9 @@ function evaluate(input, rung) {
     const labels = (pr.labels || []).map((l) => String(typeof l === "string" ? l : l?.name || "").toLowerCase());
     if (labels.some((l) => HOLD_LABELS.includes(l))) block("hold_label", "the PR carries a hold label");
     if (changesRequested) block("changes_requested", "a reviewer requested changes");
-    if (tested ? pr.mergeable !== true : pr.mergeable === false) block("not_mergeable", tested ? "GitHub does not report the PR as cleanly mergeable (conflicts or not computed yet)" : "GitHub reports merge conflicts");
+    if (medium ? pr.mergeable !== true : pr.mergeable === false) block("not_mergeable", medium ? "GitHub does not report the PR as cleanly mergeable (conflicts or not computed yet)" : "GitHub reports merge conflicts");
 
-    if (tested) {
+    if (medium) {
       if (risk?.risk !== "medium") block("risk_not_medium", `risk is ${risk?.risk ?? "unknown"}; this rung only handles medium risk (low goes through the low-risk rung, high never auto-merges)`);
     } else if (risk?.risk !== "low") {
       block("risk_not_low", `risk is ${risk?.risk ?? "unknown"}, only low risk may auto-merge`);
@@ -551,14 +655,19 @@ function evaluate(input, rung) {
       if (!(repoCfg?.allowed_actors || []).includes(review.author)) block("review_author_not_allowed", "the review was not written by an allowed actor");
       const known = [review.head_sha, review.commit_id].filter(Boolean).map((s) => String(s).toLowerCase());
       if (!known.length || known.some((s) => s !== sha.toLowerCase())) block("stale_review", "the review is for a different head sha than the PR head");
-      // The tested rung never relaxes the findings gates, whatever require_reviewer_clean says.
-      if (tested || rel.require_reviewer_clean !== false) {
+      // The medium rungs never relax the findings gates, whatever require_reviewer_clean says.
+      if (medium || rel.require_reviewer_clean !== false) {
         if (review.model_ok !== true) block("review_incomplete", "the review did not include a model review (it was skipped)");
-        // The tested rung also treats a missing or non-numeric count as a finding.
-        const bad = (n) => (tested ? !Number.isInteger(n) || n > 0 : (n || 0) > 0);
+        // The medium rungs also treat a missing or non-numeric count as a finding.
+        const bad = (n) => (medium ? !Number.isInteger(n) || n > 0 : (n || 0) > 0);
         if (bad(review.blockers)) block("blocker_finding", `the review has ${review.blockers} blocker finding(s)`);
-        if (bad(review.majors)) block("major_finding", `the review has ${review.majors} major finding(s)`);
-        if (tested ? review.deterministic_ok !== true : review.deterministic_ok === false) block("review_checks_failed", "a deterministic review check failed");
+        // The verified rung forgives Major findings that only say "could not be built or tested", and only against a
+        // valid verification record for this head sha. Blockers are never forgiven.
+        const forgiven = verified && input.verification?.state === "valid" && Number.isInteger(review.env_majors) && review.env_majors > 0 && Number.isInteger(review.majors) ? Math.min(review.env_majors, review.majors) : 0;
+        if (bad(Number.isInteger(review.majors) ? review.majors - forgiven : review.majors)) {
+          block("major_finding", `the review has ${review.majors} major finding(s)${forgiven ? ` (${forgiven} only say the work could not be built or tested)` : ""}`);
+        }
+        if (medium ? review.deterministic_ok !== true : review.deterministic_ok === false) block("review_checks_failed", "a deterministic review check failed");
         if (review.tests_ok === false) block("tests_failed", "the review states the tests are failing");
       }
     }
@@ -567,6 +676,8 @@ function evaluate(input, rung) {
     if (testsPassed === false) block("tests_marker_failed", "the worker recorded failing tests");
     if (tested) {
       testedEvidence(input, sha, block);
+    } else if (verified) {
+      verifiedEvidence(input, block);
     } else if (!Array.isArray(checks)) {
       block("checks_unavailable", "check results could not be read");
     } else if (checks.length === 0) {
@@ -578,6 +689,7 @@ function evaluate(input, rung) {
       if (pending.length) block("checks_pending", `pending check(s): ${pending.map((c) => c.name).slice(0, 5).join(", ")}`);
     }
     if (tested) testedExtras(input, block);
+    if (verified) verifiedExtras(input, sha, block);
   } catch (err) {
     block("policy_error", `policy evaluation failed: ${String(err?.message || err).slice(0, 120)}`);
   }
@@ -604,6 +716,38 @@ function testedEvidence({ checks, testsPassed, testedSha, ciPresent }, sha, bloc
   }
 }
 
+/**
+ * CI evidence for the verified rung: no check may fail or still be running, and the checks must be readable. No checks
+ * at all is fine (the verification record is the evidence), and skipped or neutral checks count as passing.
+ */
+function verifiedEvidence({ checks }, block) {
+  if (!Array.isArray(checks)) {
+    block("checks_unavailable", "check results could not be read");
+    return;
+  }
+  const failing = checks.filter((c) => c.state === "failure" || !(PASSING.has(c.state) || c.state === "pending"));
+  const pending = checks.filter((c) => c.state === "pending");
+  if (failing.length) block("checks_failing", `failing check(s): ${failing.map((c) => c.name).slice(0, 5).join(", ")}`);
+  if (pending.length) block("checks_pending", `pending check(s): ${pending.map((c) => c.name).slice(0, 5).join(", ")}`);
+}
+
+/** Gates only the verified rung has: config fit, the verification record for THIS head sha, and the owner-category floor. */
+function verifiedExtras({ repoCfg, verification, change }, sha, block) {
+  for (const p of verifiedRungProblems(repoCfg)) block("revert_disabled", p);
+  const v = verification && typeof verification === "object" ? verification : null;
+  if (!v || v.state === "none" || !["stale", "failed", "valid"].includes(v.state)) {
+    block("no_verification", "no verification record (<!-- claudevin:verified sha=... kind=device|tests result=pass -->) by an allowed actor exists");
+  } else if (v.state === "stale" || (v.state === "valid" && String(v.head_sha || "").toLowerCase() !== sha.toLowerCase())) {
+    block("stale_verification", "the verification records are for a different head sha than the PR head (a push since invalidates them)");
+  } else if (v.state === "failed") {
+    block("verification_failed", `the latest verification of this head sha recorded a failure${v.kinds?.length ? ` (${v.kinds.join(", ")})` : ""}`);
+  } else if (!(repoCfg?.allowed_actors || []).includes(v.author)) {
+    block("no_verification", "the verification record was not written by an allowed actor");
+  }
+  if (!change || typeof change !== "object" || !("category" in change)) block("change_unclassified", "the change category was not determined");
+  else if (change.category) block("owner_category", `the change is a ${change.category} and always needs a human`);
+}
+
 /** Gates only the tested rung has: config fit, scope, owner-category, and the one-per-day cap. */
 function testedExtras({ repoCfg, scope, change, mediumMergesToday }, block) {
   for (const p of testedRungProblems(repoCfg)) {
@@ -621,7 +765,7 @@ function testedExtras({ repoCfg, scope, change, mediumMergesToday }, block) {
 }
 
 /** Codes that only mean "not yet": the answer may change without anyone editing anything. */
-export const TRANSIENT_CODES = new Set(["no_review", "stale_review", "checks_pending", "recently_updated", "checks_unavailable"]);
+export const TRANSIENT_CODES = new Set(["no_review", "stale_review", "checks_pending", "recently_updated", "checks_unavailable", "no_verification", "stale_verification"]);
 
 // ------------------------------------------------------------------ change categories (oversight)
 

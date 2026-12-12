@@ -132,7 +132,9 @@ Ledger events: `review_autofix_enqueued` (with `action`, `task_id`, `attempt`), 
 When `review_autofix.enabled` and `device_verify.enabled` are both true, a PR that the loop finds clean for a head
 sha gets one ledger event `device_verify_requested` (`pr_number`, `head_sha`, `branch`, `command`). The router never
 runs `command`: the machine that has the phone (the laptop, not a host without adb) is expected to read the ledger and
-run it. Nothing consumes the event yet.
+run it. Nothing consumes the event yet. A repo on `auto_merge_verified` can close the loop: after the run, that machine
+posts a verification record with `bin/verify-record.mjs` and the release policy merges on it (see
+[AUTONOMY.md](AUTONOMY.md#the-verified-rung-auto_merge_verified)).
 
 ## Limits
 

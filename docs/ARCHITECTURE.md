@@ -30,7 +30,7 @@ Hosts. The router, the worker and four factory shards run as launchd jobs on an 
 
 1. **Task loop (router, worker).** Intake becomes a task file; the worker runs `claude -p` in a sandboxed worktree, runs `test_commands`, pushes the branch itself and opens a draft PR. The model never holds a GitHub token and never pushes.
 2. **Factory loop (shards).** Scouts and the idea generator file issues; the planner and objectives rank them; oversight and `self-improve` look at results and adjust. Per repo caps (open PRs, issues per tick) keep it from flooding a repo. See `FACTORY.md`, `OBJECTIVES.md`, `OVERSIGHT.md`.
-3. **Release loop (reviewer + policy).** Every agent PR gets a review comment (`<!-- claudevin:review -->`: deterministic checks plus a model review with Major and Blocker findings, tied to the head commit). `factory/policy.mjs` turns the review, checks and repo autonomy level into a decision with reason codes. The levels are `draft_only`, `auto_merge_low_risk` and `auto_merge_tested` (medium risk, only on hard test evidence, opt-in per repo). See `AUTONOMY.md`.
+3. **Release loop (reviewer + policy).** Every agent PR gets a review comment (`<!-- claudevin:review -->`: deterministic checks plus a model review with Major and Blocker findings, tied to the head commit). `factory/policy.mjs` turns the review, checks and repo autonomy level into a decision with reason codes. The levels are `draft_only`, `auto_merge_low_risk`, `auto_merge_tested` (medium risk, only on hard test evidence, opt-in per repo) and `auto_merge_verified` (medium risk, on a verification record posted by a machine that can build and test, opt-in per repo). See `AUTONOMY.md`.
 
 ### Make-mergeable loop (operator side)
 
