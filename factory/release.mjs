@@ -5,9 +5,10 @@
 // would have done. Merging, marking ready and deploying happen only when ALL of these hold:
 //   - no kill switch (<state>/factory/PAUSE file, quota pause)
 //   - the circuit breaker (<state>/factory/breaker.json) is not tripped for the repo
-//   - repo autonomy is "auto_merge_low_risk" (or "auto_merge_tested", which adds a stricter rung for medium risk)
-//   - factory/policy.mjs mayAutoMerge() (or mayAutoMergeTested() for a medium-risk PR) passes every gate for the
-//     CURRENT head sha
+//   - repo autonomy is "auto_merge_low_risk" (or "auto_merge_tested" / "auto_merge_verified", which each add a
+//     stricter, different rung for medium risk)
+//   - factory/policy.mjs mayAutoMerge() (or mayAutoMergeTested() / mayAutoMergeVerified() for a medium-risk PR)
+//     passes every gate for the CURRENT head sha
 // and the merge call carries that sha, so GitHub itself refuses if the head moved.
 //
 // This module never edits config/repos.json and never pushes to the default branch.
@@ -22,11 +23,15 @@ import * as guardLib from "../lib/guard.mjs";
 import {
   POLICY_ID,
   TESTED_POLICY_ID,
+  VERIFIED_POLICY_ID,
+  MEDIUM_POLICY_IDS,
   LOW_RUNG_LEVELS,
   TRANSIENT_CODES,
   classifyRisk,
   mayAutoMerge,
   mayAutoMergeTested,
+  mayAutoMergeVerified,
+  pickVerification,
   assessTestedScope,
   normalizeChecks,
   parseTestsMarker,
@@ -42,7 +47,7 @@ export const NOTE_MARKER = "<!-- claudevin:note -->";
 export const CHECK_TIMEOUT_MS = 15 * 60 * 1000;
 export const DEPLOY_TIMEOUT_MS = 30 * 60 * 1000;
 export const BREAKER_THRESHOLD = 2;
-/** The medium-risk rung is stricter: ONE bad medium merge in the window trips the breaker. */
+/** The medium-risk rungs (tested, verified) are stricter: ONE bad medium merge in the window trips the breaker. */
 export const TESTED_BREAKER_THRESHOLD = 1;
 export const BREAKER_WINDOW_MS = 7 * 24 * 3600 * 1000;
 /** At most one medium-risk auto-merge per repo in this window. */
@@ -235,7 +240,7 @@ export function breakerTrippedFor(repo) {
  * Pure: should the breaker trip? Counts distinct auto-merged PRs merged inside the window (the last 7
  * days, and after the last trip, so a re-armed breaker needs fresh failures) that later failed their
  * post-merge check or were reverted. Two such PRs trip it; ONE bad medium-risk merge (policy
- * auto_merge_tested) is enough, and it also counts toward the two.
+ * auto_merge_tested or auto_merge_verified) is enough, and it also counts toward the two.
  * @param {{events:object[], repo:string, now:Date|number}} input
  * @returns {{trip:boolean, bad:number[], bad_tested:number[]}}
  */
@@ -246,7 +251,7 @@ export function evaluateBreaker({ events, repo, now }) {
   const start = Math.max(nowMs - BREAKER_WINDOW_MS, lastTrip);
   const mergedEvents = mine.filter((e) => e.type === "auto_merged" && (Date.parse(e.ts) || 0) >= start);
   const merged = new Set(mergedEvents.map((e) => e.pr_number));
-  const mediumPrs = new Set(mergedEvents.filter((e) => e.policy === TESTED_POLICY_ID).map((e) => e.pr_number));
+  const mediumPrs = new Set(mergedEvents.filter((e) => MEDIUM_POLICY_IDS.includes(e.policy)).map((e) => e.pr_number));
   const bad = new Set();
   for (const e of mine) {
     if (!merged.has(e.pr_number)) continue;
@@ -511,7 +516,7 @@ async function postMerge(repo, repoCfg, pr, mergeSha, d, actions, policy = POLIC
           await notify(d, `could not open a revert for ${repo} #${pr.number}: a human must look at the default branch.`);
         }
       }
-    } else if (check.ok === true && policy === TESTED_POLICY_ID && repoCfg.release.deploy_command) {
+    } else if (check.ok === true && MEDIUM_POLICY_IDS.includes(policy) && repoCfg.release.deploy_command) {
       // The harness never deploys a medium-risk merge: a human ships it (docs/AUTONOMY.md).
       actions.push({ repo, pr_number: pr.number, action: "deploy_not_for_medium_risk" });
     } else if (check.ok === true && repoCfg.release.deploy_command && LOW_RUNG_LEVELS.includes(repoCfg.autonomy) && !breakerTrippedFor(repo)) {
@@ -704,6 +709,34 @@ async function evaluateTested({ repo, repoCfg, cfg, pr, sha, files, review, chec
   return { verdict, scope };
 }
 
+/**
+ * Evaluate the verified rung for a medium-risk PR. Reads the PR's comments (one call) for the verification record; an
+ * unreadable comment list is "no verification", never an exception, so the PR is simply not merged.
+ */
+async function evaluateVerified({ repo, cfg, pr, sha, review, checks, reviews, risk, change, breaker, d }) {
+  let verification;
+  try {
+    const comments = (await d.github.listIssueComments(repo, pr.number, d.ghDeps)) || [];
+    verification = pickVerification(comments, { allowedActors: cfg.allowed_actors, headSha: sha });
+  } catch {
+    verification = { state: "unreadable", head_sha: null, kinds: [], author: null };
+  }
+  const verdict = mayAutoMergeVerified({
+    pr,
+    review,
+    checks,
+    testsPassed: parseTestsMarker(pr.body),
+    verification,
+    change,
+    repoCfg: cfg,
+    risk,
+    breaker,
+    changesRequested: hasChangesRequested(reviews),
+    now: d.nowDate(),
+  });
+  return { verdict, verification };
+}
+
 async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, memory, actions }) {
   const pr = await d.github.getPull(repo, number, d.ghDeps);
   const sha = String(pr?.head?.sha || "");
@@ -737,9 +770,14 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   const change = classifyChange({ labels: pr.labels, files, risk, title: pr.title });
   const testedActive = effective === "auto_merge_tested" && risk.risk === "medium";
   // The medium-risk rung is evaluated for every medium PR, enabled or not: when it is not enabled this is the dry run.
-  const tested = risk.risk === "medium" ? await evaluateTested({ repo, repoCfg, cfg, pr, sha, files, review, checks, reviews, risk, change, breaker, active: testedActive, d }) : null;
-  const verdict = testedActive ? tested.verdict : lowVerdict;
-  const policy = testedActive ? TESTED_POLICY_ID : POLICY_ID;
+  const verifiedActive = effective === "auto_merge_verified" && risk.risk === "medium";
+  // A repo on the verified level has its own rung for medium PRs: the tested rung's dry run is not run for it.
+  const tested = risk.risk === "medium" && !verifiedActive ? await evaluateTested({ repo, repoCfg, cfg, pr, sha, files, review, checks, reviews, risk, change, breaker, active: testedActive, d }) : null;
+  const verified = verifiedActive ? await evaluateVerified({ repo, cfg, pr, sha, review, checks, reviews, risk, change, breaker, d }) : null;
+  const verdict = testedActive ? tested.verdict : verifiedActive ? verified.verdict : lowVerdict;
+  const policy = testedActive ? TESTED_POLICY_ID : verifiedActive ? VERIFIED_POLICY_ID : POLICY_ID;
+  // Evidence the medium rungs add to their ledger decisions.
+  const rungExtra = testedActive ? { scope: tested.scope.stats } : verifiedActive ? { verification: verified.verification.state, verified_kinds: verified.verification.kinds } : {};
   const record = (decision, extra = {}, as = { verdict, policy }) => {
     const key = `${repo}#${number}@${sha}|${as.policy}|${decision}|${as.verdict.codes.join(",")}`;
     const act = decision === "merge" || decision === "mark_ready";
@@ -779,7 +817,7 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   }
 
   if (!verdict.ok) {
-    record("blocked", testedActive ? { scope: tested.scope.stats } : {});
+    record("blocked", rungExtra);
     actions.push({ repo, pr_number: number, action: "blocked", codes: verdict.codes });
     // A repo on the low-risk rung gets the medium rung's dry run too, so its would_merge count is visible before opting in.
     if (tested && !testedActive) {
@@ -847,7 +885,7 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
     actions.push({ repo, pr_number: number, action: "aborted_head_changed" });
     return {};
   }
-  record("merge", { approval });
+  record("merge", { approval, ...rungExtra });
   let res;
   try {
     res = await mergePull(repo, number, { sha, method: repoCfg.release.merge_method }, d);

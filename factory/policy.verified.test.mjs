@@ -1,0 +1,352 @@
+// The verified rung (autonomy "auto_merge_verified"): pure-function tests for the verification record and every gate.
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  mayAutoMerge,
+  mayAutoMergeTested,
+  mayAutoMergeVerified,
+  parseVerificationRecord,
+  pickVerification,
+  renderVerificationMarker,
+  unverifiableMajorCount,
+  pickHarnessReview,
+  PR_BODY_MARKER,
+  REVIEW_MARKER,
+  VERIFIED_POLICY_ID,
+  MEDIUM_POLICY_IDS,
+  LOW_RUNG_LEVELS,
+  TESTED_POLICY_ID,
+} from "./policy.mjs";
+import { loadConfig, repoConfig, verifiedRungProblems, AUTONOMY_LEVELS } from "../lib/config.mjs";
+
+const SHA = "a".repeat(40);
+const OTHER = "b".repeat(40);
+const NOW = new Date("2026-12-11T12:00:00Z");
+const ALLOWED = ["octo"];
+
+function cfg(patch = {}) {
+  const c = loadConfig({ owner_login: "octo", repos: { "octo/app": { autonomy: "auto_merge_verified", ...patch } } });
+  return repoConfig(c, "octo/app");
+}
+
+const record = (sha = SHA, kind = "device", result = "pass") => renderVerificationMarker({ sha, kind, result });
+const comment = (body, login = "octo", at = "2026-12-11T11:00:00Z") => ({ body, user: { login }, created_at: at });
+const VALID = { state: "valid", head_sha: SHA, kinds: ["device"], author: "octo" };
+
+function good(over = {}) {
+  return {
+    pr: {
+      state: "open",
+      draft: false,
+      merged: false,
+      head: { sha: SHA, ref: "claude/issue-1-fix", repo: { full_name: "octo/app" } },
+      base: { ref: "main", repo: { full_name: "octo/app" } },
+      user: { login: "octo" },
+      labels: [],
+      created_at: "2026-12-09T12:00:00Z",
+      updated_at: "2026-12-11T10:00:00Z",
+      mergeable: true,
+      body: PR_BODY_MARKER,
+    },
+    review: { head_sha: SHA, commit_id: SHA, author: "octo", model_ok: true, blockers: 0, majors: 0, tests_ok: true, deterministic_ok: true, env_majors: 0 },
+    checks: [{ name: "ci", state: "success" }],
+    testsPassed: null,
+    verification: VALID,
+    change: { category: null, reasons: [] },
+    risk: { risk: "medium", reasons: [] },
+    breaker: false,
+    changesRequested: false,
+    now: NOW,
+    repoCfg: cfg(),
+    ...over,
+  };
+}
+const withPr = (patch) => good({ pr: { ...good().pr, ...patch } });
+const withReview = (patch) => good({ review: { ...good().review, ...patch } });
+
+// ---- the record
+
+test("the marker format is exact and round-trips", () => {
+  assert.equal(record(), `<!-- claudevin:verified sha=${SHA} kind=device result=pass -->`);
+  assert.deepEqual(parseVerificationRecord(`${record()}\nTested on a Pixel 8, all flows ok.`), { sha: SHA, kind: "device", result: "pass" });
+  assert.deepEqual(parseVerificationRecord(record(SHA, "tests", "fail")), { sha: SHA, kind: "tests", result: "fail" });
+  assert.deepEqual(parseVerificationRecord(`\r\n  ${record(SHA.toUpperCase())}\r\ntext`), { sha: SHA, kind: "device", result: "pass" });
+  assert.equal(VERIFIED_POLICY_ID, "auto_merge_verified/v1");
+});
+
+test("renderVerificationMarker refuses a short sha, an unknown kind and an unknown result", () => {
+  assert.throws(() => renderVerificationMarker({ sha: "abc123", kind: "device", result: "pass" }), /40 character/);
+  assert.throws(() => renderVerificationMarker({ sha: SHA, kind: "manual", result: "pass" }), /kind/);
+  assert.throws(() => renderVerificationMarker({ sha: SHA, kind: "device", result: "ok" }), /result/);
+});
+
+test("parseVerificationRecord ignores anything that is not exactly the marker at the start of the comment", () => {
+  for (const body of [
+    "",
+    null,
+    undefined,
+    "looks good to me",
+    `see below\n${record()}`, // not at the start: a quote or a paste
+    `<!-- claudevin:verified sha=${"a".repeat(39)} kind=device result=pass -->`, // short sha
+    `<!-- claudevin:verified sha=${SHA} kind=manual result=pass -->`,
+    `<!-- claudevin:verified sha=${SHA} kind=device result=ok -->`,
+    `<!-- claudevin:verified kind=device sha=${SHA} result=pass -->`, // wrong attribute order
+    `<!-- claudevin:verified sha=${SHA} kind=device result=pass`, // unterminated
+    `<!-- claudevin:verified sha=${"z".repeat(40)} kind=device result=pass -->`,
+  ]) {
+    assert.equal(parseVerificationRecord(body), null, JSON.stringify(body));
+  }
+});
+
+test("pickVerification: no comment, or only comments by people who are not allowed actors, is 'none'", () => {
+  const opts = { allowedActors: ALLOWED, headSha: SHA };
+  assert.equal(pickVerification([], opts).state, "none");
+  assert.equal(pickVerification(null, opts).state, "none");
+  assert.equal(pickVerification([comment("looks fine")], opts).state, "none");
+  assert.equal(pickVerification([comment(record(), "stranger")], opts).state, "none", "anyone can paste the marker");
+  assert.equal(pickVerification([{ body: record() }], opts).state, "none", "no author, no trust");
+});
+
+test("pickVerification: a record for another sha is stale, so a newer push invalidates it", () => {
+  const r = pickVerification([comment(record(OTHER))], { allowedActors: ALLOWED, headSha: SHA });
+  assert.equal(r.state, "stale");
+  assert.equal(pickVerification([comment(record(OTHER, "device", "fail"))], { allowedActors: ALLOWED, headSha: SHA }).state, "stale");
+});
+
+test("pickVerification: a valid record for the head sha, from an allowed actor", () => {
+  const r = pickVerification([comment(`${record()}\nall good`), comment(record(OTHER, "device", "fail"), "octo", "2026-12-11T11:30:00Z")], { allowedActors: ALLOWED, headSha: SHA.toUpperCase() });
+  assert.deepEqual(r, { state: "valid", head_sha: SHA, kinds: ["device"], author: "octo" });
+});
+
+test("pickVerification: the newest record of a kind decides, in both directions", () => {
+  const opts = { allowedActors: ALLOWED, headSha: SHA };
+  const pass = comment(record(SHA, "device", "pass"), "octo", "2026-12-11T10:00:00Z");
+  const fail = comment(record(SHA, "device", "fail"), "octo", "2026-12-11T10:30:00Z");
+  assert.equal(pickVerification([pass, fail], opts).state, "failed");
+  assert.equal(pickVerification([fail, pass], opts).state, "failed", "order in the list does not matter, the timestamp does");
+  const rerun = comment(record(SHA, "device", "pass"), "octo", "2026-12-11T11:00:00Z");
+  assert.equal(pickVerification([pass, fail, rerun], opts).state, "valid", "a later pass answers an earlier fail of the same kind");
+  // Same timestamp: list order breaks the tie, the later entry wins.
+  assert.equal(pickVerification([comment(record(SHA, "device", "pass")), comment(record(SHA, "device", "fail"))], opts).state, "failed");
+});
+
+test("pickVerification: a failure of any kind blocks even when another kind passed", () => {
+  const opts = { allowedActors: ALLOWED, headSha: SHA };
+  const device = comment(record(SHA, "device", "pass"), "octo", "2026-12-11T10:00:00Z");
+  const tests = comment(record(SHA, "tests", "fail"), "octo", "2026-12-11T10:30:00Z");
+  const r = pickVerification([device, tests], opts);
+  assert.equal(r.state, "failed");
+  assert.deepEqual(r.kinds, ["tests"]);
+  const both = pickVerification([device, comment(record(SHA, "tests", "pass"), "octo", "2026-12-11T10:30:00Z")], opts);
+  assert.equal(both.state, "valid");
+  assert.deepEqual(both.kinds.sort(), ["device", "tests"]);
+});
+
+test("pickVerification: an untrusted fail cannot block, an untrusted pass cannot allow", () => {
+  const opts = { allowedActors: ALLOWED, headSha: SHA };
+  assert.equal(pickVerification([comment(record()), comment(record(SHA, "device", "fail"), "stranger", "2026-12-11T12:00:00Z")], opts).state, "valid");
+  assert.equal(pickVerification([comment(record(SHA, "device", "pass"), "stranger")], opts).state, "none");
+});
+
+// ---- the rung
+
+test("the baseline medium PR with a valid record passes every gate; the low and tested rungs refuse the same input", () => {
+  const r = mayAutoMergeVerified(good());
+  assert.deepEqual(r.codes, []);
+  assert.equal(r.ok, true);
+  assert.equal(mayAutoMerge(good()).ok, false);
+  assert.ok(mayAutoMerge(good()).codes.includes("risk_not_low"));
+  assert.ok(mayAutoMergeTested(good()).codes.includes("autonomy_not_tested"));
+  assert.deepEqual(MEDIUM_POLICY_IDS, [TESTED_POLICY_ID, VERIFIED_POLICY_ID]);
+  assert.ok(AUTONOMY_LEVELS.includes("auto_merge_verified"));
+  assert.ok(LOW_RUNG_LEVELS.includes("auto_merge_verified"), "the level includes the low rung");
+});
+
+const GATES = [
+  ["autonomy draft_only", () => good({ repoCfg: cfg({ autonomy: "draft_only" }) }), "autonomy_not_verified"],
+  ["autonomy low rung only", () => good({ repoCfg: cfg({ autonomy: "auto_merge_low_risk" }) }), "autonomy_not_verified"],
+  ["autonomy tested rung only", () => good({ repoCfg: cfg({ autonomy: "auto_merge_tested", test_commands: [["npm", "test"]], release: { post_merge_check: [["npm", "test"]] } }) }), "autonomy_not_verified"],
+  ["breaker tripped", () => good({ breaker: true }), "breaker_tripped"],
+  ["fork PR", () => withPr({ head: { sha: SHA, ref: "claude/x", repo: { full_name: "stranger/app" } } }), "fork_pr"],
+  ["author not allowed", () => withPr({ user: { login: "stranger" } }), "author_not_allowed"],
+  ["wrong branch prefix", () => withPr({ head: { sha: SHA, ref: "feature/x", repo: { full_name: "octo/app" } } }), "branch_prefix"],
+  ["head is the default branch", () => withPr({ head: { sha: SHA, ref: "main", repo: { full_name: "octo/app" } } }), "branch_prefix"],
+  ["targets another base", () => withPr({ base: { ref: "develop", repo: { full_name: "octo/app" } } }), "base_branch_mismatch"],
+  ["revert branch", () => withPr({ head: { sha: SHA, ref: "claude/revert-1-abc", repo: { full_name: "octo/app" } } }), "revert_pr"],
+  ["revert marker in the body", () => withPr({ body: "<!-- claudevin:revert pr=3 -->" }), "revert_pr"],
+  ["hold label", () => withPr({ labels: [{ name: "hold" }] }), "hold_label"],
+  ["do-not-merge label", () => withPr({ labels: ["do-not-merge"] }), "hold_label"],
+  ["closed PR", () => withPr({ state: "closed" }), "pr_not_open"],
+  ["merge conflict", () => withPr({ mergeable: false }), "not_mergeable"],
+  ["mergeable not computed yet", () => withPr({ mergeable: null }), "not_mergeable"],
+  ["recently updated", () => withPr({ updated_at: "2026-12-11T11:55:00Z" }), "recently_updated"],
+  ["risk low", () => good({ risk: { risk: "low", reasons: [] } }), "risk_not_medium"],
+  ["risk high", () => good({ risk: { risk: "high", reasons: [] } }), "risk_not_medium"],
+  ["risk missing", () => good({ risk: undefined }), "risk_not_medium"],
+  ["no review", () => good({ review: null }), "no_review"],
+  ["stale review", () => withReview({ head_sha: OTHER, commit_id: OTHER }), "stale_review"],
+  ["review by someone else", () => withReview({ author: "stranger" }), "review_author_not_allowed"],
+  ["model review skipped", () => withReview({ model_ok: false }), "review_incomplete"],
+  ["blocker finding", () => withReview({ blockers: 1 }), "blocker_finding"],
+  ["major finding", () => withReview({ majors: 1 }), "major_finding"],
+  ["blocker count missing", () => withReview({ blockers: undefined }), "blocker_finding"],
+  ["major count missing", () => withReview({ majors: null }), "major_finding"],
+  ["deterministic check failed", () => withReview({ deterministic_ok: false }), "review_checks_failed"],
+  ["deterministic check unknown", () => withReview({ deterministic_ok: undefined }), "review_checks_failed"],
+  ["review says tests fail", () => withReview({ tests_ok: false }), "tests_failed"],
+  ["worker marker says failing", () => good({ testsPassed: false }), "tests_marker_failed"],
+  ["checks unreadable", () => good({ checks: null }), "checks_unavailable"],
+  ["failing check", () => good({ checks: [{ name: "ci", state: "success" }, { name: "lint", state: "failure" }] }), "checks_failing"],
+  ["pending check", () => good({ checks: [{ name: "ci", state: "pending" }] }), "checks_pending"],
+  ["changes requested", () => good({ changesRequested: true }), "changes_requested"],
+  ["owner category (self change)", () => good({ change: { category: "self_change", reasons: [] } }), "owner_category"],
+  ["owner category (restricted)", () => good({ change: { category: "restricted_change", reasons: [] } }), "owner_category"],
+  ["change not classified", () => good({ change: undefined }), "change_unclassified"],
+  ["no verification input at all", () => good({ verification: undefined }), "no_verification"],
+  ["no verification record", () => good({ verification: { state: "none" } }), "no_verification"],
+  ["comments unreadable", () => good({ verification: { state: "unreadable" } }), "no_verification"],
+  ["stale verification", () => good({ verification: { state: "stale", head_sha: null, kinds: [], author: null } }), "stale_verification"],
+  ["verification for another sha slipped through", () => good({ verification: { ...VALID, head_sha: OTHER } }), "stale_verification"],
+  ["failed verification", () => good({ verification: { state: "failed", head_sha: SHA, kinds: ["device"], author: "octo" } }), "verification_failed"],
+  ["verification by a stranger slipped through", () => good({ verification: { ...VALID, author: "stranger" } }), "no_verification"],
+  ["revert on failure switched off", () => good({ repoCfg: { ...cfg(), release: { ...cfg().release, revert_on_failure: false } } }), "revert_disabled"],
+  ["no PR", () => good({ pr: null }), "no_pr"],
+];
+
+for (const [name, build, code] of GATES) {
+  test(`mayAutoMergeVerified gate: ${name} blocks alone`, () => {
+    const r = mayAutoMergeVerified(build());
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.ok(r.codes.includes(code), `${code} in ${r.codes}`);
+    assert.equal(r.reasons.length, r.codes.length);
+    if (code !== "no_pr") assert.deepEqual(r.codes.filter((c) => c !== code), [], "only that gate may fire");
+  });
+}
+
+test("reason codes for a missing, stale and failed record are distinct and reasons are readable", () => {
+  const code = (v) => mayAutoMergeVerified(good({ verification: v })).codes;
+  assert.deepEqual(code({ state: "none" }), ["no_verification"]);
+  assert.deepEqual(code({ state: "stale" }), ["stale_verification"]);
+  assert.deepEqual(code({ state: "failed", kinds: ["tests"], head_sha: SHA, author: "octo" }), ["verification_failed"]);
+  assert.match(mayAutoMergeVerified(good({ verification: { state: "none" } })).reasons[0], /claudevin:verified/);
+});
+
+test("risk: high never merges, even with a valid record and a clean review", () => {
+  const r = mayAutoMergeVerified(good({ risk: { risk: "high", reasons: ["CI or workflow file"] } }));
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.codes, ["risk_not_medium"]);
+});
+
+test("a blocker finding is never forgiven, with or without a record", () => {
+  assert.ok(mayAutoMergeVerified(withReview({ blockers: 1, env_majors: 1, majors: 1 })).codes.includes("blocker_finding"));
+  assert.ok(mayAutoMergeVerified(withReview({ blockers: 1 })).codes.includes("blocker_finding"));
+});
+
+test("Major findings that only say the work could not be built or tested are forgiven, but only against a valid record", () => {
+  const review = { majors: 1, env_majors: 1 };
+  assert.equal(mayAutoMergeVerified(withReview(review)).ok, true);
+  for (const v of [{ state: "none" }, { state: "stale" }, { state: "failed", head_sha: SHA, kinds: ["device"], author: "octo" }]) {
+    const r = mayAutoMergeVerified(good({ review: { ...good().review, ...review }, verification: v }));
+    assert.ok(r.codes.includes("major_finding"), JSON.stringify(v));
+  }
+});
+
+test("only the environmental Majors are forgiven: a real Major next to one still blocks", () => {
+  assert.ok(mayAutoMergeVerified(withReview({ majors: 2, env_majors: 1 })).codes.includes("major_finding"));
+  assert.equal(mayAutoMergeVerified(withReview({ majors: 2, env_majors: 2 })).ok, true);
+  assert.ok(mayAutoMergeVerified(withReview({ majors: 1, env_majors: 0 })).codes.includes("major_finding"));
+  assert.ok(mayAutoMergeVerified(withReview({ majors: 1, env_majors: undefined })).codes.includes("major_finding"));
+  assert.ok(mayAutoMergeVerified(withReview({ majors: 1, env_majors: "1" })).codes.includes("major_finding"));
+  assert.ok(mayAutoMergeVerified(withReview({ majors: 1, env_majors: -1 })).codes.includes("major_finding"));
+  // More forgiven than declared must not go negative and hide anything: majors 1, env 5 forgives one.
+  assert.equal(mayAutoMergeVerified(withReview({ majors: 1, env_majors: 5 })).ok, true);
+});
+
+test("require_reviewer_clean=false does not relax the verified rung", () => {
+  const c = { ...cfg(), release: { ...cfg().release, require_reviewer_clean: false } };
+  const r = mayAutoMergeVerified(good({ repoCfg: c, review: { ...good().review, majors: 2, model_ok: false } }));
+  assert.ok(r.codes.includes("major_finding") && r.codes.includes("review_incomplete"));
+});
+
+test("checks: none at all is fine (the record is the evidence), skipped and neutral pass, failing and pending do not", () => {
+  assert.equal(mayAutoMergeVerified(good({ checks: [] })).ok, true);
+  assert.equal(mayAutoMergeVerified(good({ checks: [{ name: "a", state: "skipped" }, { name: "b", state: "neutral" }, { name: "c", state: "success" }] })).ok, true);
+  assert.deepEqual(mayAutoMergeVerified(good({ checks: [{ name: "ci", state: "failure" }, { name: "x", state: "pending" }] })).codes, ["checks_failing", "checks_pending"]);
+});
+
+test("the worker's tests marker is optional here, and a recorded failure still blocks", () => {
+  assert.equal(mayAutoMergeVerified(good({ testsPassed: null })).ok, true);
+  assert.equal(mayAutoMergeVerified(good({ testsPassed: true })).ok, true);
+  assert.deepEqual(mayAutoMergeVerified(good({ testsPassed: false })).codes, ["tests_marker_failed"]);
+});
+
+test("no scope, size, age or daily cap gate: the verification record and the findings are the evidence", () => {
+  const r = mayAutoMergeVerified(good({ pr: { ...good().pr, created_at: "2026-11-01T00:00:00Z" } }));
+  assert.equal(r.ok, true);
+});
+
+test("mayAutoMergeVerified never throws on garbage and stays blocked", () => {
+  for (const input of [undefined, null, {}, { pr: 5 }, { pr: {}, repoCfg: null }, { checks: "x", verification: 3, change: 4 }, { verification: { state: "valid" } }]) {
+    const r = mayAutoMergeVerified(input);
+    assert.equal(r.ok, false);
+    assert.ok(r.codes.length > 0);
+  }
+});
+
+test("the low rung also runs at the verified level", () => {
+  const low = { ...good(), risk: { risk: "low", reasons: [] }, testsPassed: true, checks: [{ name: "ci", state: "success" }] };
+  assert.equal(mayAutoMerge(low).ok, true);
+});
+
+// ---- config fit
+
+test("verifiedRungProblems: only revert_on_failure is required", () => {
+  assert.deepEqual(verifiedRungProblems(cfg()), []);
+  assert.deepEqual(verifiedRungProblems({ release: { revert_on_failure: false } }), ["release.revert_on_failure must be true"]);
+  assert.deepEqual(verifiedRungProblems({}), ["release.revert_on_failure must be true"]);
+  assert.deepEqual(verifiedRungProblems(null), ["release.revert_on_failure must be true"]);
+});
+
+// ---- the environmental-finding heuristic on a real review body
+
+function reviewBody(findings) {
+  const L = [REVIEW_MARKER, "## Automated review", "", `Reviewed commit: ${SHA}`, "", "### Deterministic checks", "", "- Deny-listed paths: PASS", "- Secret scan of the diff: PASS", "- Diff size: PASS (10 changed lines, limit 150)", "", "### Model review", "", "Summary.", "", "Tests (as stated in the PR, not run by the reviewer): passing"];
+  for (const [sev, items] of Object.entries(findings)) {
+    L.push("", `#### ${sev} (${items.length})`, "");
+    for (const t of items) L.push(`- ${t}`);
+  }
+  return L.join("\n");
+}
+const pick = (body) => pickHarnessReview([{ body, commit_id: SHA, user: { login: "octo" }, submitted_at: "2026-12-11T09:00:00Z" }], { allowedActors: ALLOWED, headSha: SHA });
+
+test("unverifiableMajorCount counts only Major bullets that only say nothing was built or tested", () => {
+  const env = "Nothing was compiled or tested in this review, the Gradle build could not be run.";
+  const real = "`Foo.kt`: the new cache is never invalidated, so stale data is shown after sign-out.";
+  assert.equal(pick(reviewBody({ Major: [env] })).env_majors, 1);
+  assert.equal(pick(reviewBody({ Major: [env, real] })).env_majors, 1);
+  assert.equal(pick(reviewBody({ Major: [real] })).env_majors, 0);
+  assert.equal(pick(reviewBody({})).env_majors, 0);
+  // A Blocker bullet is never counted as an environmental Major.
+  assert.equal(pick(reviewBody({ Blocker: [env] })).env_majors, 0);
+  assert.equal(pick(reviewBody({ Blocker: [env], Major: [real] })).env_majors, 0);
+});
+
+test("unverifiableMajorCount is stricter than the router heuristic: long bullets and unmatched counts never count", () => {
+  const env = "Nothing was compiled or tested in this review.";
+  const long = `${env} ${"Also the retry loop in sync() can spin forever when the server returns 429. ".repeat(8)}`;
+  assert.ok(long.length > 400);
+  assert.equal(unverifiableMajorCount(reviewBody({ Major: [long] }), 1), 0);
+  // The heading says 2 but only one bullet could be read: the count cannot be trusted.
+  assert.equal(unverifiableMajorCount(reviewBody({ Major: [env] }), 2), 0);
+  assert.equal(unverifiableMajorCount("", 0), 0);
+  assert.equal(unverifiableMajorCount(null, 1), 0);
+});
+
+test("an environmental Major from a real review body flows through to a merge verdict", () => {
+  const env = "Nothing was compiled, built or tested here; the Android toolchain is not available to the reviewer.";
+  const review = pick(reviewBody({ Major: [env] }));
+  assert.equal(review.majors, 1);
+  assert.equal(review.env_majors, 1);
+  assert.equal(mayAutoMergeVerified(good({ review })).ok, true);
+  assert.ok(mayAutoMergeVerified(good({ review, verification: { state: "stale" } })).codes.includes("major_finding"));
+});
