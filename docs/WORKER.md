@@ -37,6 +37,17 @@ A `comment` task with `spec.continue_branch` (a `claude/...` branch, must alread
 out that branch, runs the model, and pushes the new commit to the same branch (fast-forward). No new PR is
 opened and no second `pr_opened` event is written; the harness comments on `spec.pr_number`.
 
+With `spec.merge_default: true` (only honoured together with `continue_branch`; set by the router's review auto-fix,
+see [ROUTER.md](ROUTER.md)) the worker first runs `git merge --no-commit --no-ff` of `origin/<default_branch>` into
+the worktree. If the branch already contains it the task ends as `no_change`. Conflicts stay in the working tree
+for the model to resolve (the harness does the merge, so the model needs no git permission). The gates (deny paths,
+secret scan, diff size) then judge the diff against the default branch tip, that is the PR's net change, not the
+changes main brought in. Leftover `<<<<<<<` / `>>>>>>>` markers are rejected (`conflict_markers_left`). The result is
+committed as a real two-parent merge commit and pushed as a fast-forward; there is no rebase and no force push.
+
+A task with `spec.autofix` set may end with the model's first line `NEEDS-HUMAN: <reason>`. The worker then pushes
+nothing, appends `review_autofix_needs_human` to the ledger and posts one `<!-- claudevin:note -->` comment on the PR.
+
 ## Resource checks
 
 The worker checks `github` and `disk` before it claims anything and `github` again before the model run;

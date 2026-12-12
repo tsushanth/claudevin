@@ -338,6 +338,24 @@ export async function runTask(task, deps = {}) {
       releaseRepo();
     }
 
+    // 2b. Make-mergeable follow-up (router review_autofix, docs/ROUTER.md): merge the default branch into the PR
+    // branch (a real merge commit, never a rebase) and leave any conflicts for the model to resolve.
+    // The harness runs the merge itself, so the model needs no git permission. The task field is a flag only:
+    // the branch merged is always the repo's configured default branch.
+    let merge = null;
+    if (continueBranch && task.spec?.merge_default === true) {
+      const target = `refs/remotes/origin/${defaultBranch}`;
+      const targetSha = (await must(["rev-parse", "--verify", `${target}^{commit}`], wt)).trim();
+      const m = await git([...COMMIT_IDENTITY, "merge", "--no-commit", "--no-ff", "--quiet", targetSha], wt);
+      const unmerged = (await git(["diff", "--name-only", "--diff-filter=U"], wt)).stdout.split("\n").filter(Boolean);
+      const pending = (await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], wt)).code === 0;
+      if (m.code !== 0 && !unmerged.length) {
+        return done({ outcome: "failed", branch, notes: `could not merge ${defaultBranch} into the branch: ${tail(m.stderr || m.stdout, 300)}` });
+      }
+      if (!pending) return done({ outcome: "no_change", branch, notes: `the branch already contains ${defaultBranch}; nothing to merge` });
+      merge = { targetSha, conflicted: unmerged, pending };
+    }
+
     // 3. Setup commands (run by the harness, not by the model).
     for (const cmd of repoCfg.setup_commands) {
       const r = await d.runCmd(cmd[0], cmd.slice(1), { cwd: wt, timeoutMs, env: repoCfg.env });
@@ -394,16 +412,35 @@ export async function runTask(task, deps = {}) {
       return done({ ...usage, outcome: "failed", branch, notes: `model run did not finish: ${why}` });
     }
 
-    // 6. Diff against the base commit (includes anything the model committed itself).
+    // 5b. A follow-up from the router's review_autofix loop may stop and say a human is needed (for example two
+    // sides of a conflict that contradict each other). Nothing is pushed; the ledger and the PR say so.
+    if (task.spec?.autofix && /^\s*NEEDS-HUMAN\b/i.test(String(run.text || ""))) {
+      const reason = clip(String(run.text).replace(/^\s*NEEDS-HUMAN:?\s*/i, "").replace(/@/g, "@\u200b"), 400);
+      d.ledger.appendEvent({ type: "review_autofix_needs_human", task_id: task.id, repo: task.repo, pr_number: task.spec.pr_number ?? task.source?.number ?? null, action: task.spec.autofix.action ?? null, reason });
+      const target = task.spec.pr_number ?? task.source?.number;
+      if (target) {
+        try {
+          await d.github.commentIssue(task.repo, target, `${NOTE_MARKER}\nReview auto-fix stopped: a human needs to look at this PR.\n\nReason: ${reason}`, { gh: d.gh });
+        } catch {
+          // best effort; the ledger event above is the record
+        }
+      }
+      return done({ ...usage, outcome: "no_change", branch, notes: `needs human: ${reason}` });
+    }
+
+    // 6. Diff against the base commit (includes anything the model committed itself). A merge task diffs against
+    // the default branch tip instead, which is the PR's net change and what the gates below must judge.
     await must(["add", "-A"], wt);
-    const files = (await must(["diff", "--cached", "--no-renames", "--name-only", baseSha], wt)).split("\n").filter(Boolean);
+    const diffBase = merge ? merge.targetSha : baseSha;
+    const files = (await must(["diff", "--cached", "--no-renames", "--name-only", diffBase], wt)).split("\n").filter(Boolean);
     if (!files.length) return done({ ...usage, outcome: "no_change", branch, notes: clip(run.text, 300) || "the model made no change" });
-    const diff = await must(["diff", "--cached", "--no-renames", "--no-color", "--no-ext-diff", baseSha], wt);
-    const stat = (await must(["diff", "--cached", "--no-renames", "--stat", baseSha], wt)).trim();
+    const diff = await must(["diff", "--cached", "--no-renames", "--no-color", "--no-ext-diff", diffBase], wt);
+    const stat = (await must(["diff", "--cached", "--no-renames", "--stat", diffBase], wt)).trim();
 
     const reject = (reason) => done({ ...usage, outcome: "rejected", branch, reject_reason: reason, notes: reason });
     const paths = d.guard.checkPaths(files, repoCfg.deny_paths);
     if (!paths.ok) return reject(`deny_path: ${paths.violations.slice(0, 5).join("; ")}`);
+    if (merge && /^(<<<<<<< |>>>>>>> )/m.test(addedLines(diff))) return reject("conflict_markers_left");
     const secrets = d.guard.scanForSecrets(addedLines(diff));
     if (secrets.length) return reject(`secret_detected: ${[...new Set(secrets.map((s) => s.kind))].join(", ")}`);
     const size = d.guard.checkSize(diff, maxDiff);
@@ -411,9 +448,15 @@ export async function runTask(task, deps = {}) {
 
     // 7. Commit as a single squashed commit with the harness identity.
     const head = (await must(["rev-parse", "HEAD"], wt)).trim();
-    if (head !== baseSha) await must(["reset", "--soft", baseSha], wt);
     const title = clip(String(task.spec?.title || `Agent change for ${task.id}`).replace(/\s+/g, " "), 100);
-    await must([...COMMIT_IDENTITY, "commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", `${title}\n\nCo-authored-by: Claude <noreply@anthropic.com>`], wt);
+    if (merge) {
+      // A real merge commit (two parents), so the push is a fast-forward of the PR branch and GitHub sees the base merged.
+      if (head !== baseSha || (await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], wt)).code !== 0) return reject("merge_state_lost");
+      await must([...COMMIT_IDENTITY, "commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", `Merge ${defaultBranch} into ${branch}\n\nCo-authored-by: Claude <noreply@anthropic.com>`], wt);
+    } else {
+      if (head !== baseSha) await must(["reset", "--soft", baseSha], wt);
+      await must([...COMMIT_IDENTITY, "commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", `${title}\n\nCo-authored-by: Claude <noreply@anthropic.com>`], wt);
+    }
 
     // 8. Tests (a failing run still opens the draft PR, labelled in the body). They run on the commit just made,
     // which is exactly what step 9 pushes; its sha goes into the PR header next to the pass marker.
