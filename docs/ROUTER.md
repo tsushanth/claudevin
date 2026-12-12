@@ -15,8 +15,8 @@ For every enabled repo in `config/repos.json`:
 | Open PR on a `reviewer.branch_prefixes` branch, not yet reviewed at its head sha | `review` | `review:<repo>#<pr>:<head sha>` |
 | PR on those branches merged since the last poll | `lesson` (plus ledger `pr_merged`) | `lesson:<repo>#<pr>` |
 | PR on those branches closed without merging | ledger `pr_closed` only | n/a |
-| Open agent PR conflicting with the default branch (opt-in `review_autofix`) | `comment` with `spec.merge_default` | `autoconflict:<repo>#<pr>:<base sha>` |
-| Open agent PR whose latest claudevin review is for the head sha and has Blocker or Major findings, or whose CI failed on the head (opt-in `review_autofix`) | `comment` | `autofix:<repo>#<pr>:<head sha>` |
+| Open agent PR conflicting with the default branch (`review_autofix`, on by default) | `comment` with `spec.merge_default` | `autoconflict:<repo>#<pr>:<base sha>` |
+| Open agent PR whose latest claudevin review is for the head sha and has Blocker or Major findings, or whose CI failed on the head (`review_autofix`, on by default) | `comment` | `autofix:<repo>#<pr>:<head sha>` |
 | `wiki.cron` is `weekly`, once per ISO week | `wiki` | `wiki:<repo>:<YYYY-Www>` |
 | Entry in the repo's `schedules`, once per UTC day (`daily`) or ISO week (`weekly`) | `issue` with `source.type: "schedule"` | `schedule:<repo>:<name>:<YYYY-MM-DD or YYYY-Www>` |
 
@@ -35,10 +35,10 @@ Only content authored by a login in the repo's `allowed_actors` (case-insensitiv
 - Comments and reviews that contain a marker starting with `<!-- claudevin:` are treated as the harness's own output and never trigger work. The reviewer must put `<!-- claudevin:review -->` in every review body; the router uses it to know a PR was reviewed at a given sha. Other worker comments (such as the "PR opened" note) should start with `<!-- claudevin:note -->` so they cannot loop.
 - Re-labeling is handled per labeling event: the harness commenting on an issue bumps `updated_at` but does not create a new task. A new `labeled` event by an allowed actor does.
 
-## Review auto-fix (opt-in make-mergeable loop)
+## Review auto-fix (make-mergeable loop)
 
-Off by default. Without it, a review with Major findings, a conflict or a red check only blocks the release gate
-and waits for a human. With `review_autofix.enabled` the router sends those problems back to the agent that wrote
+On by default for every enabled repo; set `review_autofix.enabled` to `false` in a repo's entry to turn it off. With it off, a review with Major findings, a conflict or a red check only blocks the release gate
+and waits for a human. With the loop on the router sends those problems back to the agent that wrote
 the PR, so the PR gets itself into a mergeable state. It is a loop, bounded by caps:
 
 1. **Conflicts** (`conflicts`). GitHub reports the PR as not mergeable with the default branch. The router enqueues
@@ -81,7 +81,7 @@ Config (per repo, all keys optional; the block can be left out entirely):
 
 ```json
 "review_autofix": {
-  "enabled": false,
+  "enabled": true,
   "max_attempts_per_pr": 2,
   "max_per_day": 10,
   "only_agent_branches": true,
@@ -91,15 +91,28 @@ Config (per repo, all keys optional; the block can be left out entirely):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `false` | Turn the loop on for this repo. Nothing below does anything while this is false. |
+| `enabled` | `true` | `false` turns the loop off for this repo. Nothing below does anything while it is false. |
 | `max_attempts_per_pr` | `2` | Fix tasks ever enqueued for one PR, all actions together (1 to 5). A conflict fix plus a findings fix uses both. |
 | `max_per_day` | `10` | Fix tasks per repo per UTC day (1 to 100). Retried the next day. |
 | `only_agent_branches` | `true` | Only PRs whose head branch matches `reviewer.branch_prefixes`. `false` also looks at other same-repo PRs by an allowed author, but the worker can only continue `claude/` branches, so others are skipped (`branch_not_continuable`). |
 | `actions` | all three | Narrow the loop, for example `["review_findings"]`. |
 
-To enable it for one repo, set `"review_autofix": { "enabled": true }` in that repo's entry in `config/repos.json`;
+To turn it off for one repo, set `"review_autofix": { "enabled": false }` in that repo's entry in `config/repos.json`;
 the router re-reads the config on every poll. Fix tasks are normal `comment` tasks: they count against
-`max_runs_per_day`, honour the quota pause, and skip PRs labelled `hold` or `do-not-merge`.
+`max_runs_per_day` and honour the quota pause. A PR labelled `hold`, `do-not-merge` or `needs-owner` is fixed like any
+other: the loop never merges, so those labels only matter to the merge policy (AUTONOMY.md), which is unchanged.
+
+### One-time backfill
+
+`agentctl autofix-backfill [--repo owner/name] [--dry]` scans ALL currently open agent PRs of the enabled repos (or one
+repo) and enqueues, through the same code path and dedupe keys as the poll, the follow-up tasks for PRs that already
+need one: a current review with real Major/Blocker findings, a conflict with the default branch, or failing checks.
+`max_attempts_per_pr` still applies; `max_per_day` is ignored for this run (and the run does not count against it);
+the global `max_runs_per_day` and the quota pause still apply, and PRs deferred by them are retried by the normal poll.
+It prints one line per PR (`enqueued`, `would_enqueue`, `skipped` with the reason, `deferred`, `clean`) and a summary.
+`--dry` shows what would be enqueued and changes nothing. Running it twice enqueues nothing the second time (a fix
+queued or running for the PR, the dedupe keys and the loop's own seen-list all stop a repeat). Do not run it at the
+same moment as `agentctl poll`, which also writes `router.json`.
 
 Safety: the review text is output about an untrusted diff, so it is quoted, never trusted as owner instructions. A
 review only counts when its author is in `allowed_actors` (anyone can paste the marker into a review comment). The
@@ -107,8 +120,8 @@ PR must be in the same repo, by an allowed author. A fix task runs with the same
 secret scan as any other task; for a merge task the gates judge the PR's net change against the default branch.
 
 Ledger events: `review_autofix_enqueued` (with `action`, `task_id`, `attempt`), `review_autofix_skipped` (with
-`reason`: `only_unverifiable_findings`, `max_attempts_reached`, `max_per_day_reached`, `hold_label`,
-`branch_not_continuable`, `secret_in_findings`), `review_autofix_needs_human`.
+`reason`: `only_unverifiable_findings`, `max_attempts_reached`, `max_per_day_reached`,
+`branch_not_continuable`, `secret_in_findings`; there is no hold-label skip), `review_autofix_needs_human`.
 
 ### Device verification hook (extension point)
 

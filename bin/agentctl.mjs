@@ -15,6 +15,9 @@ commands:
   poll [--loop]                  look for new work on GitHub once (--loop: keep polling every schedule.poll_seconds)
   turbo [on|off|status] [--until HH:MM|ISO] [--concurrency N] [--runs N] [--poll S] [--worker S] [--tick M]
                                  run at maximum frequency until a deadline, then fall back by itself
+  autofix-backfill [--repo owner/name] [--dry]
+                                 one-time scan of every open agent PR: queue the review auto-fix follow-ups the poll
+                                 would (ignores the per-day cap once; --dry changes nothing)
   work [--once]                  run the worker (loop, or one pass with --once)
   queue [--status <status>]      list tasks
   enqueue <repo> <title> [--body <text>]
@@ -203,6 +206,32 @@ async function cmdTurbo(args, io) {
   io.out(`turbo: ON until ${o.until} (local ${new Date(o.until).toString()})`);
   io.out(JSON.stringify(o.values, null, 2));
   io.out("Running jobs pick this up on their next cycle; no restart needed. Undo early with: agentctl turbo off");
+  return 0;
+}
+
+/** One-time backfill of the review auto-fix loop over all open agent PRs (docs/ROUTER.md "Review auto-fix"). */
+async function cmdAutofixBackfill(args, io) {
+  const { flags, positional } = parseArgs(args, { repo: "string", dry: "bool" });
+  if (positional.length) throw new UsageError("autofix-backfill takes no positional arguments (use --repo owner/name)");
+  const repo = flags.repo ?? null;
+  if (repo !== null && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new UsageError(`--repo must look like owner/name, got ${JSON.stringify(repo)}`);
+  const { autofixBackfill } = await loadModule("router/poll.mjs", io);
+  const r = await autofixBackfill({}, { repo, dry: Boolean(flags.dry) });
+  if (r.error) {
+    io.err(`autofix-backfill: ${r.error}`);
+    return 1;
+  }
+  io.out(`autofix-backfill${r.dry ? " (dry run, nothing changed)" : ""}`);
+  for (const rp of r.repos) {
+    io.out(`${rp.repo}: ${rp.open} open PR(s), ${rp.candidates} agent PR(s) considered`);
+    for (const row of rp.rows) {
+      const who = row.pr === null ? "  (repo)" : `  #${row.pr}`;
+      io.out(`${who} ${row.outcome}: ${row.reason}${row.action && row.action !== row.reason ? ` (${row.action})` : ""}`);
+    }
+  }
+  const t = r.totals;
+  io.out(`summary: ${r.dry ? `would enqueue ${t.would_enqueue}` : `enqueued ${t.enqueued}`}, deferred ${t.deferred}, skipped ${t.skipped}, clean ${t.clean}`);
+  if (t.deferred) io.out("deferred PRs are not marked handled: the normal poll retries them (quota pause, max_runs_per_day).");
   return 0;
 }
 
@@ -566,6 +595,8 @@ export async function main(argv, overrides = {}) {
         return await cmdPoll(rest, io);
       case "turbo":
         return await cmdTurbo(rest, io);
+      case "autofix-backfill":
+        return await cmdAutofixBackfill(rest, io);
       case "work":
         return await cmdWork(rest, io);
       case "queue":
