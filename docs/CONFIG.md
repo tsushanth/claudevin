@@ -48,7 +48,9 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | `setup_commands` | `[]` | Commands run in the worktree before Claude, each as an argv array (no shell), for example `[["npm", "ci"]]`. |
 | `test_commands` | `[]` | Commands run after Claude. Output tail goes in the PR body. A failing test still opens a draft PR, marked "tests failing". |
 | `device_test_commands` | `[]` | Commands run after `test_commands`, only if those did not fail, on the attached Android phone (`ANDROID_SERIAL` is set) and only when the phone is free; otherwise skipped and the PR gets the label `needs-device-check`. Argv arrays, no shell. See [RESOURCES.md](RESOURCES.md). |
-| `allowed_bash` | `[]` | Bash command prefixes the model may run. Keep it narrow. |
+| `allowed_bash` | `./gradlew`, `gradle`, `npm test`, `npm run`, `npm ci`, `npm install`, `npx`, `node`, `python -m pytest`, `python3 -m pytest`, `pytest`, `git status`, `git diff`, `git log` | Bash command prefixes the model may run, inside the sandbox. Setting it replaces the default; `[]` means no Bash at all. The default applies only to the Claude Code provider (other providers run commands without a sandbox and get only what you list). |
+| `sandbox.allowed_hosts` | package registries (Gradle, Maven, Google Maven, JitPack, npm, PyPI; see [WORKER.md](WORKER.md#build-and-test-tooling-works-by-default)) | Exact hosts the model's sandboxed commands may reach. `[]` means no network. |
+| `sandbox.write_paths` | `~/.gradle/{caches,wrapper,daemon,native,notifications,jdks}`, `~/.npm`, `~/.cache/pip`, `~/.cargo/{registry,git}` | Package caches outside the worktree the sandboxed commands may write. `[]` means none. Secret locations are refused. |
 | `deny_paths` | built-in defaults plus yours | Globs (`**`, `*`, trailing `/` for a directory). A change touching one is rejected. Defaults: `.github/`, `**/.env*`, `**/*.pem`, `**/*.key`, `**/id_rsa*`. |
 | `max_diff_lines` | 150 | Added plus removed lines allowed. Larger diffs are rejected. |
 | `wiki.enabled` | false | Generate a weekly read-only wiki summary kept outside the repo. |

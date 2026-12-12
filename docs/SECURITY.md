@@ -35,7 +35,7 @@ Note that even an allowed actor can paste hostile text (for example copying an e
 
 ## What the sandbox does and does not cover
 
-The worker passes Claude Code a settings file with a `sandbox` section and `permissions.deny` rules: writes are limited to the worktree, reads of common credential locations are denied (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/.gnupg`, `~/.netrc`, `~/.mcp.json`, plus `.env*` files through permission rules), and the network allowlist is empty by default. The settings ask Claude Code to refuse to run when the sandbox cannot start. The Bash tool is limited to the `allowed_bash` list.
+The worker passes Claude Code a settings file with a `sandbox` section and `permissions.deny` rules: writes are limited to the worktree, reads of common credential locations are denied (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/.gnupg`, `~/.netrc`, `~/.mcp.json`, plus `.env*` files through permission rules), and the network allowlist is limited to package registries by default (Gradle, Maven, Google Maven, JitPack, npm, PyPI; see [WORKER.md](WORKER.md#build-and-test-tooling-works-by-default)), with package cache directories (`~/.gradle/caches`, `~/.npm`, `~/.cache/pip`, `~/.cargo/registry`) also writable. Both can be replaced per repo with `sandbox.allowed_hosts` and `sandbox.write_paths`; an empty list means none. The settings ask Claude Code to refuse to run when the sandbox cannot start. The Bash tool is limited to the `allowed_bash` list (a default set of common build and test commands when a repo sets none).
 
 What this does **not** give you:
 

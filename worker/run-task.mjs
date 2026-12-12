@@ -10,8 +10,9 @@ import * as githubLib from "../lib/github.mjs";
 import * as ledgerLib from "../lib/ledger.mjs";
 import * as queueLib from "../lib/queue.mjs";
 import { defaultAllowedTools, defaultDisallowedTools } from "./claude-runner.mjs";
-import { runLLM } from "../llm/index.mjs";
-import { buildSettings, writeSettings } from "./sandbox-settings.mjs";
+import { runLLM, resolveProvider } from "../llm/index.mjs";
+import { DEFAULT_ALLOWED_BASH } from "../lib/sandbox-defaults.mjs";
+import { buildSettings, writeSettings, resolveWritePaths } from "./sandbox-settings.mjs";
 import { checkResource as realCheckResource, withDevice as realWithDevice, classifyTransient } from "../lib/resources.mjs";
 import { resolveOversight, requiresApproval, inform, AWAITING_LABEL } from "../factory/oversight.mjs";
 
@@ -41,7 +42,7 @@ export const NOTE_MARKER = "<!-- claudevin:note -->";
 const CONTINUE_BRANCH_RE = /^claude\/[A-Za-z0-9._\/-]+$/;
 const SYSTEM_APPEND =
   "You are running headless inside an automated harness. Do not commit, push or open a pull request; " +
-  "the harness does that. Do not use the network. Stop when the task is done.";
+  "the harness does that. Network access is limited to package registries for build and test tools; do not fetch anything else. Stop when the task is done.";
 
 /** Identity used for task commits (no operator identity). */
 export const COMMIT_IDENTITY = ["-c", "user.name=claudevin", "-c", "user.email=noreply@users.noreply.github.com"];
@@ -350,11 +351,16 @@ export async function runTask(task, deps = {}) {
     const common = (await must(["rev-parse", "--path-format=absolute", "--git-common-dir"], wt)).trim();
     const settings = buildSettings({
       worktree: wtReal,
+      allowedHosts: repoCfg.sandbox?.allowed_hosts,
+      cacheWritePaths: resolveWritePaths(repoCfg.sandbox?.write_paths),
       extraWritePaths: [gitDir, path.join(common, "objects"), path.join(common, "refs", "heads"), path.join(common, "logs")],
     });
     const settingsPath = writeSettings(path.join(d.paths.work, "_settings", task.id), settings);
 
     // 5. Prompt and model run.
+    // A repo's own allowed_bash always wins. Unset: the default build/test set, but only for Claude Code, whose Bash runs in
+    // the OS sandbox; other providers run commands unsandboxed, so they get none unless the repo lists some.
+    const allowedBash = repoCfg.allowed_bash_explicit || resolveProvider(d.config, "implement").provider !== "claude-code" ? repoCfg.allowed_bash : [...DEFAULT_ALLOWED_BASH];
     const k = d.knowledge;
     const context = k.getContext ? await k.getContext(task.repo, task) : "";
     const promptNotes = [];
@@ -368,7 +374,7 @@ export async function runTask(task, deps = {}) {
       systemAppend: SYSTEM_APPEND,
       maxTurns,
       timeoutMs,
-      allowedTools: defaultAllowedTools(repoCfg.allowed_bash),
+      allowedTools: defaultAllowedTools(allowedBash),
       disallowedTools: defaultDisallowedTools(),
       settingsPath,
       claudeBin: d.claudeBin,
