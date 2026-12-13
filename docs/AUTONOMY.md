@@ -191,6 +191,9 @@ Pixel 8, Android 15: install, sign-in, record, playback and export all ok.
 ```
 
 - `kind=device`: the change ran on a real device. `kind=tests`: the repo's build and tests ran on a machine that can.
+- A record that also states the build succeeded (a `kind=tests` pass, or a `kind=device` pass with the line
+  `Built with assembleDebug at this sha.` on its own line after the marker) additionally lets the policy forgive
+  `build_settled` Major findings, see below.
 - The marker alone is never trusted. The comment must be written by an actor in the repo's `allowed_actors`, the same
   trust rule the review marker uses; a marker pasted by anyone else is ignored. A marker that is not the first thing in the
   comment (quoted, or in the middle of text) is not a record.
@@ -211,17 +214,46 @@ Pixel 8, Android 15: install, sign-in, record, playback and export all ok.
 | `verification_failed` | the latest record of some kind for the current head sha says `result=fail` |
 | `no_review`, `stale_review`, `review_author_not_allowed`, `review_incomplete`, `review_checks_failed`, `tests_failed` | a harness review by an allowed actor exists for the current head sha, includes the model review, passed its deterministic checks and does not say the tests fail. `require_reviewer_clean: false` is ignored on this rung, and a missing count counts as a finding |
 | `blocker_finding` | zero Blocker findings, always. A Blocker is never forgiven, even one that only says "could not build" |
-| `major_finding` | zero Major findings, EXCEPT Majors that only say the work could not be built or tested, which are forgiven only while a valid record exists (see below) |
+| `major_finding` | zero Major findings, EXCEPT Majors of two forgivable classes (`unverifiable`, `build_settled`), which are forgiven only while a valid record exists (see below). The blocked reason says how many of each were forgiven |
 | `checks_unavailable`, `checks_failing`, `checks_pending` | checks are readable, none failing, none still running. Skipped and neutral checks pass. No checks at all is fine: the record is the evidence |
 | `tests_marker_failed` | the worker did not record failing tests (the worker's passing marker is not required here) |
 | `not_mergeable` | GitHub says `mergeable: true` (not "unknown") |
 | `recently_updated`, `clock_unknown` | nothing changed on the PR in the last 10 minutes. A record comment is activity, so a merge follows the record by at least 10 minutes |
 | `owner_category` | `classifyChange` says the PR is an ordinary change: it does not touch the factory itself, a restricted area (store listing, pricing, billing, permissions, privacy, dependencies, auth) or carry a needs-owner label. A person decides those, whatever a device showed |
 
-Forgivable Majors: the same conservative text heuristic the review auto-fix loop uses (`isUnverifiableFinding` in
-`router/autofix.mjs`: "nothing was compiled or tested", "could not build", "the sandbox blocked the shell") and one more
-rule on top: a bullet longer than 400 characters never counts (a real defect can sit next to the disclaimer), and when the
-`#### Major (n)` count does not match the bullets that could be read, nothing counts. Anything else Major blocks.
+Forgivable Majors, two classes, both only against a valid verification record for the current head sha (no record, a
+stale one or a failed one forgives nothing). In both, when the `#### Major (n)` count does not match the bullets that
+could be read, nothing counts, and a class never counts a finding the other class already took. Blockers are never
+forgiven, and neither class touches any other gate (deterministic checks including deny-listed paths, secret scan and diff
+size; CI; mergeability; the owner-category floor; the breaker; `revert_on_failure`).
+
+1. `unverifiable`: the same conservative text heuristic the review auto-fix loop uses (`isUnverifiableFinding` in
+   `router/autofix.mjs`: "nothing was compiled or tested", "could not build", "the sandbox blocked the shell") plus one
+   rule on top: a bullet longer than 400 characters never counts (a real defect can sit next to the disclaimer).
+2. `build_settled`: a finding whose only point is "this was never compiled / assumes this API, signature or type exists",
+   which a successful build of exactly this commit answers (example: "Nobody has compiled this. The diff assumes
+   `QueueManager.contains(id)` exists with this exact signature ... Run `./gradlew :app:compileDebugKotlin`"). It is
+   decided by `isBuildSettledFinding` in `factory/policy.mjs` and is stricter than class 1 in what it demands, and larger
+   in length (cap 1000 characters, because these findings are wordy):
+   - EVERY sentence must be a "nobody compiled / could not confirm" statement, an assumption that an API, method,
+     property, signature, type, import or nullability exists, or an instruction to run the build or check the API; at
+     least one must be the first or second kind. A sentence about anything else ("the cache is never invalidated")
+     keeps the finding blocking.
+   - No word that claims concrete behaviour or touches a sensitive area may appear anywhere in it: crash, leak, race,
+     deadlock, wrong or incorrect result, security, permission, data loss, injection, token, secret, password,
+     credential, delete, remove, overwrite, corrupt, infinite loop, regression, null pointer, runtime, exception, stale,
+     duplicate, thread, concurrency, memory, auth, login, payment, billing and similar. The list is deliberately broad: a
+     false hit costs one human look, a miss costs a bad merge. "fails to compile" is fine.
+   - The record must state the build succeeded: a passing `kind=tests` record, or a passing `kind=device` record that
+     carries the line `Built with assembleDebug at this sha.` on a line of its own after the marker (the device runner
+     writes it only after `assembleDebug` of that exact sha succeeded, then installed, launched and kept the app alive).
+     Records without it keep the old behaviour: class 2 forgives nothing and the blocked reason names the missing line.
+     The sentence only counts in a record by an allowed actor for the current head sha, from the newest passing record of
+     its kind.
+
+The decision reports what was forgiven: the blocked reason reads "(forgiven: 1 only doubt that it builds, settled by the
+verified build)", the `release_decision` ledger event carries `forgiven_majors: {unverifiable, build_settled}` and
+`build_settled_record`, and the merge comment adds "Forgiven Major findings: n (unverifiable: a, build_settled: b)".
 
 There is deliberately no size cap, sensitive-path scope check, PR age cap, test-in-the-diff rule or one-a-day cap: the
 medium risk class already bounds the size (above 3x the low-risk line cap is high risk), the owner-category floor covers

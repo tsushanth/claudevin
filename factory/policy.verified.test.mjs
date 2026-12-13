@@ -9,6 +9,9 @@ import {
   pickVerification,
   renderVerificationMarker,
   unverifiableMajorCount,
+  buildSettledMajorCount,
+  isBuildSettledFinding,
+  BUILD_SETTLED_RECORD_LINE,
   pickHarnessReview,
   PR_BODY_MARKER,
   REVIEW_MARKER,
@@ -115,7 +118,7 @@ test("pickVerification: a record for another sha is stale, so a newer push inval
 
 test("pickVerification: a valid record for the head sha, from an allowed actor", () => {
   const r = pickVerification([comment(`${record()}\nall good`), comment(record(OTHER, "device", "fail"), "octo", "2026-12-11T11:30:00Z")], { allowedActors: ALLOWED, headSha: SHA.toUpperCase() });
-  assert.deepEqual(r, { state: "valid", head_sha: SHA, kinds: ["device"], author: "octo" });
+  assert.deepEqual(r, { state: "valid", head_sha: SHA, kinds: ["device"], author: "octo", build_settled: false });
 });
 
 test("pickVerification: the newest record of a kind decides, in both directions", () => {
@@ -349,4 +352,177 @@ test("an environmental Major from a real review body flows through to a merge ve
   assert.equal(review.env_majors, 1);
   assert.equal(mayAutoMergeVerified(good({ review })).ok, true);
   assert.ok(mayAutoMergeVerified(good({ review, verification: { state: "stale" } })).codes.includes("major_finding"));
+});
+
+
+// ---- build_settled: Major findings a successful build answers
+
+const LISTEN_AI_214 =
+  "`android/app/src/main/java/com/listenai/ui/playback/PlayerScreen.kt`: Nobody has compiled this. The diff assumes `QueueManager.contains(id)` and `QueueManager.addToQueue(article)` exist with these exact signatures. It also assumes `currentArticle` is non-null in this scope and has the type `addToQueue` expects. Run `./gradlew :app:compileDebugKotlin` and check QueueManager's API before merging.";
+const BUILT = { ...VALID, build_settled: true };
+
+test("isBuildSettledFinding: the real ListenAI#214 finding qualifies; the old class misses it (\"Nobody\" is not in its patterns)", () => {
+  assert.equal(isBuildSettledFinding(LISTEN_AI_214), true);
+  assert.equal(unverifiableMajorCount(reviewBody({ Major: [LISTEN_AI_214] }), 1), 0, "the old class does not take it");
+  assert.equal(buildSettledMajorCount(reviewBody({ Major: [LISTEN_AI_214] }), 1), 1);
+  assert.equal(pick(reviewBody({ Major: [LISTEN_AI_214] })).build_majors, 1);
+  assert.equal(pick(reviewBody({ Major: [LISTEN_AI_214] })).env_majors, 0);
+});
+
+test("isBuildSettledFinding: shorter and plainer forms of the same point qualify", () => {
+  for (const t of [
+    "This was never compiled and assumes `Foo.bar(x)` exists with that signature. Run ./gradlew compileDebugKotlin.",
+    "The diff assumes the `Repo.load()` method exists and returns a `List<Item>`. Check the API before merging.",
+    "Not compiled: it assumes `Config.timeout` is a nullable property of type Long. Verify the type compiles.",
+    "I could not confirm that `Player.seekTo(ms)` exists. The change assumes this signature.",
+  ]) assert.equal(isBuildSettledFinding(t), true, t);
+});
+
+test("isBuildSettledFinding: any claim about behaviour keeps the finding blocking", () => {
+  for (const extra of [
+    "It will crash on rotation.",
+    "The new coroutine can leak the player.",
+    "There is a race between the seek and the load.",
+    "This returns the wrong result when the queue is empty.",
+    "It also weakens security.",
+    "It needs a new permission.",
+    "A failed write means data loss.",
+    "The query is open to injection.",
+    "It logs the auth token.",
+    "It exposes a secret.",
+    "It will delete the user's files.",
+    "It overwrites the saved position.",
+    "A NullPointerException is possible.",
+    "It would throw at runtime.",
+    "An unexpected exception may be thrown.",
+    "The cache goes stale.",
+    "It uses a deprecated thing on the main thread.",
+  ]) {
+    assert.equal(isBuildSettledFinding(`${LISTEN_AI_214} ${extra}`), false, extra);
+    assert.equal(isBuildSettledFinding(`Nobody has compiled this and it assumes \`A.b()\` exists. ${extra}`), false, extra);
+  }
+});
+
+test("isBuildSettledFinding: every sentence must be about the build, not just one of them", () => {
+  // No behaviour word, but the second sentence is a real defect claim that a build does not settle.
+  assert.equal(isBuildSettledFinding("Nobody has compiled this. The new cache is never invalidated after sign-out."), false);
+  assert.equal(isBuildSettledFinding("Nobody has compiled this. The retry logic looks too aggressive."), false);
+  // Only instructions, no no-build or assumption statement: nothing says why.
+  assert.equal(isBuildSettledFinding("Run ./gradlew compileDebugKotlin before merging."), false);
+  // "assumes" without an API/type word is a behaviour assumption.
+  assert.equal(isBuildSettledFinding("Nobody has compiled this. It assumes the server answers within a second."), false);
+  // Nothing about the build at all.
+  assert.equal(isBuildSettledFinding("`Foo.kt`: the title is not trimmed."), false);
+  assert.equal(isBuildSettledFinding(""), false);
+  assert.equal(isBuildSettledFinding(null), false);
+});
+
+test("isBuildSettledFinding: has its own length cap (1000), not the old 400", () => {
+  const base = "Nobody has compiled this. The diff assumes `Foo.bar(x)` exists with that signature.";
+  const padded = (n) => `${base} ${"Check that `Foo.bar(x)` exists with this exact signature. ".repeat(n)}`;
+  const ok = padded(8);
+  assert.ok(ok.length > 400 && ok.length <= 1000, String(ok.length));
+  assert.equal(isBuildSettledFinding(ok), true);
+  assert.equal(isBuildSettledFinding(padded(30)), false);
+});
+
+test("buildSettledMajorCount: counts a class-two Major once, never double counts class one, never counts Blockers, needs matched bullets", () => {
+  const env = "Nothing was compiled or tested in this review, the Gradle build could not be run.";
+  const real = "`Foo.kt`: the new cache is never invalidated, so stale data is shown after sign-out.";
+  assert.equal(buildSettledMajorCount(reviewBody({ Major: [env] }), 1), 0, "short env finding belongs to the first class");
+  assert.equal(buildSettledMajorCount(reviewBody({ Major: [env, LISTEN_AI_214] }), 2), 1);
+  assert.equal(unverifiableMajorCount(reviewBody({ Major: [env, LISTEN_AI_214] }), 2), 1);
+  assert.equal(buildSettledMajorCount(reviewBody({ Major: [LISTEN_AI_214, real] }), 2), 1);
+  assert.equal(buildSettledMajorCount(reviewBody({ Blocker: [LISTEN_AI_214] }), 0), 0);
+  assert.equal(buildSettledMajorCount(reviewBody({ Blocker: [LISTEN_AI_214], Major: [real] }), 1), 0);
+  assert.equal(buildSettledMajorCount(reviewBody({ Major: [LISTEN_AI_214] }), 2), 0, "declared count does not match the bullets");
+  assert.equal(buildSettledMajorCount("", 0), 0);
+});
+
+test("pickVerification: build_settled needs the sentence on its own line of a passing device record, or a passing tests record", () => {
+  const opts = { allowedActors: ALLOWED, headSha: SHA };
+  const dev = (text, at) => comment(`${record()}\n${text}`, "octo", at);
+  assert.equal(pickVerification([dev(`Pixel 8: ok\n${BUILD_SETTLED_RECORD_LINE}`)], opts).build_settled, true);
+  assert.equal(pickVerification([dev(`${BUILD_SETTLED_RECORD_LINE}`)], opts).build_settled, true);
+  assert.equal(pickVerification([comment(`${record()}\r\nPixel 8\r\n${BUILD_SETTLED_RECORD_LINE}\r\n`)], opts).build_settled, true);
+  assert.equal(pickVerification([comment(record())], opts).build_settled, false, "a device record without the sentence keeps today's behaviour");
+  assert.equal(pickVerification([dev("Pixel 8: ok")], opts).build_settled, false);
+  assert.equal(pickVerification([dev(`Not true: ${BUILD_SETTLED_RECORD_LINE}`)], opts).build_settled, false, "must be a whole line");
+  assert.equal(pickVerification([dev(`${BUILD_SETTLED_RECORD_LINE} Not.`)], opts).build_settled, false);
+  assert.equal(pickVerification([dev(`built with assembleDebug at this sha.`)], opts).build_settled, false, "exact text");
+  // The marker line itself is not the place for it: only lines after the marker count, and a quoted sentence before it is not a record at all.
+  assert.equal(pickVerification([comment(`${BUILD_SETTLED_RECORD_LINE}\n${record()}`)], opts).state, "none");
+  // kind=tests counts without the sentence.
+  assert.equal(pickVerification([comment(record(SHA, "tests", "pass"))], opts).build_settled, true);
+  // Failed, stale, untrusted, other-sha records never settle a build.
+  assert.equal(pickVerification([comment(`${record(SHA, "device", "fail")}\n${BUILD_SETTLED_RECORD_LINE}`)], opts).build_settled, false);
+  assert.equal(pickVerification([comment(`${record(SHA, "device", "pass")}\n${BUILD_SETTLED_RECORD_LINE}`, "stranger")], opts).build_settled, false);
+  assert.equal(pickVerification([comment(`${record(OTHER)}\n${BUILD_SETTLED_RECORD_LINE}`)], opts).build_settled, false);
+  // A later device pass without the sentence replaces an earlier one with it (newest of the kind decides).
+  const first = dev(BUILD_SETTLED_RECORD_LINE, "2026-12-11T10:00:00Z");
+  const later = dev("rerun, ok", "2026-12-11T11:00:00Z");
+  assert.equal(pickVerification([first, later], opts).build_settled, false);
+  assert.equal(pickVerification([later, first], opts).build_settled, false);
+  // A failed tests record fails the whole verification, whatever the device record says.
+  const failedTests = comment(record(SHA, "tests", "fail"), "octo", "2026-12-11T12:00:00Z");
+  assert.equal(pickVerification([dev(BUILD_SETTLED_RECORD_LINE, "2026-12-11T10:00:00Z"), failedTests], opts).build_settled, false);
+});
+
+test("build_settled Majors are forgiven only with a valid record that states the build succeeded", () => {
+  const review = { majors: 1, env_majors: 0, build_majors: 1 };
+  const r = mayAutoMergeVerified(good({ review: { ...good().review, ...review }, verification: BUILT }));
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.forgiven, { unverifiable: 0, build_settled: 1 });
+  // A valid record without the build statement: today's behaviour, and the reason says why.
+  const noSentence = mayAutoMergeVerified(good({ review: { ...good().review, ...review }, verification: VALID }));
+  assert.ok(noSentence.codes.includes("major_finding"));
+  assert.match(noSentence.reasons.join("\n"), /does not state the build succeeded/);
+  assert.match(noSentence.reasons.join("\n"), /Built with assembleDebug at this sha\./);
+  assert.deepEqual(noSentence.forgiven, { unverifiable: 0, build_settled: 0 });
+  for (const v of [{ state: "none" }, { state: "stale" }, { state: "failed", head_sha: SHA, kinds: ["device"], author: "octo", build_settled: false }, { ...BUILT, state: "failed" }]) {
+    const x = mayAutoMergeVerified(good({ review: { ...good().review, ...review }, verification: v }));
+    assert.ok(x.codes.includes("major_finding"), JSON.stringify(v));
+  }
+  // build_settled must be exactly true (no truthy strings).
+  assert.ok(mayAutoMergeVerified(good({ review: { ...good().review, ...review }, verification: { ...VALID, build_settled: "yes" } })).codes.includes("major_finding"));
+});
+
+test("build_settled: counts must be real integers, a real Major next to one still blocks, never more than declared is forgiven", () => {
+  const withB = (patch) => good({ review: { ...good().review, ...patch }, verification: BUILT });
+  assert.ok(mayAutoMergeVerified(withB({ majors: 1, build_majors: 0 })).codes.includes("major_finding"));
+  assert.ok(mayAutoMergeVerified(withB({ majors: 1, build_majors: undefined })).codes.includes("major_finding"));
+  assert.ok(mayAutoMergeVerified(withB({ majors: 1, build_majors: "1" })).codes.includes("major_finding"));
+  assert.ok(mayAutoMergeVerified(withB({ majors: 1, build_majors: -1 })).codes.includes("major_finding"));
+  assert.ok(mayAutoMergeVerified(withB({ majors: 2, build_majors: 1 })).codes.includes("major_finding"));
+  assert.ok(mayAutoMergeVerified(withB({ majors: 2, env_majors: 1, build_majors: 0 })).codes.includes("major_finding"));
+  assert.equal(mayAutoMergeVerified(withB({ majors: 2, env_majors: 1, build_majors: 1 })).ok, true);
+  assert.deepEqual(mayAutoMergeVerified(withB({ majors: 2, env_majors: 1, build_majors: 1 })).forgiven, { unverifiable: 1, build_settled: 1 });
+  // Over-claiming cannot hide a Major: majors 2, env 2, build 2 forgives two in total.
+  assert.deepEqual(mayAutoMergeVerified(withB({ majors: 2, env_majors: 2, build_majors: 2 })).forgiven, { unverifiable: 2, build_settled: 0 });
+  assert.deepEqual(mayAutoMergeVerified(withB({ majors: 1, env_majors: 0, build_majors: 5 })).forgiven, { unverifiable: 0, build_settled: 1 });
+  // A Blocker is never forgiven by either class.
+  assert.ok(mayAutoMergeVerified(withB({ blockers: 1, majors: 1, build_majors: 1 })).codes.includes("blocker_finding"));
+});
+
+test("build_settled does not relax any other gate", () => {
+  const review = { ...good().review, majors: 1, build_majors: 1 };
+  const base = { review, verification: BUILT };
+  const codes = (over) => mayAutoMergeVerified(good({ ...base, ...over })).codes;
+  assert.deepEqual(codes({}), []);
+  assert.deepEqual(codes({ review: { ...review, deterministic_ok: false } }), ["review_checks_failed"]);
+  assert.deepEqual(codes({ review: { ...review, tests_ok: false } }), ["tests_failed"]);
+  assert.deepEqual(codes({ checks: [{ name: "ci", state: "failure" }] }), ["checks_failing"]);
+  assert.deepEqual(codes({ checks: [{ name: "ci", state: "pending" }] }), ["checks_pending"]);
+  assert.deepEqual(codes({ change: { category: "restricted_change", reasons: [] } }), ["owner_category"]);
+  assert.deepEqual(codes({ breaker: true }), ["breaker_tripped"]);
+  assert.deepEqual(codes({ risk: { risk: "high", reasons: [] } }), ["risk_not_medium"]);
+  assert.deepEqual(codes({ repoCfg: { ...cfg(), release: { revert_on_failure: false } } }), ["revert_disabled"]);
+  assert.ok(codes({ pr: { ...good().pr, mergeable: false } }).includes("not_mergeable"));
+});
+
+test("the other rungs never read build_majors", () => {
+  const review = { ...good().review, majors: 1, build_majors: 1, env_majors: 1 };
+  const low = mayAutoMerge({ ...good({ review, verification: BUILT }), repoCfg: { ...cfg(), autonomy: "auto_merge_low_risk" }, risk: { risk: "low", reasons: [] } });
+  assert.ok(low.codes.includes("major_finding"));
+  assert.equal("forgiven" in low, false);
 });
