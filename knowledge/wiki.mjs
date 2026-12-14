@@ -105,7 +105,7 @@ export async function generateWiki(task, deps = {}) {
 
   const stats = { cost_usd: run.costUsd || 0, turns: run.turns || 0, duration_ms: Date.now() - started };
   if (run.quota) {
-    (deps.setQuotaPause || realSetQuotaPause)(deps.quotaPauseHours || 6);
+    (deps.setQuotaPause || realSetQuotaPause)(deps.quotaPauseHours || 6, { resetAt: run.quotaResetAt });
     return result("failed", { ...stats, notes: "quota or rate limit hit, wiki skipped" });
   }
   if (!run.ok) return result("failed", { ...stats, notes: "claude run failed" });

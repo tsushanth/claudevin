@@ -130,3 +130,17 @@ test("timeouts and max turns are not ok", async () => {
   assert.equal(m.ok, false);
   assert.equal(m.subtype, "error_max_turns");
 });
+
+test("a limit message's reset time is returned as quotaResetAt, and only for quota failures", async () => {
+  const limited = fakeRun(JSON.stringify({ is_error: true, subtype: "success", result: "You've hit your weekly limit · resets 11am (America/Los_Angeles)" }), { code: 1 });
+  const r = await runClaude({ cwd: "/", prompt: "p" }, { run: limited });
+  assert.equal(r.quota, true);
+  const ms = Date.parse(r.quotaResetAt);
+  assert.ok(ms > Date.now() && ms <= Date.now() + 24 * 3600 * 1000, r.quotaResetAt);
+  assert.equal(new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", hour: "numeric", minute: "2-digit" }).format(new Date(ms)), "11:00 AM");
+
+  const noTime = fakeRun("Error: 429 rate limit exceeded", { code: 1 });
+  assert.equal((await runClaude({ cwd: "/", prompt: "p" }, { run: noTime })).quotaResetAt, null);
+  const fine = fakeRun(JSON.stringify({ is_error: false, subtype: "success", result: "The limit resets 11am (America/Los_Angeles)" }));
+  assert.equal((await runClaude({ cwd: "/", prompt: "p" }, { run: fine })).quotaResetAt, null);
+});

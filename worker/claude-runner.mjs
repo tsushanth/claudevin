@@ -1,7 +1,7 @@
 // Runs the Claude Code CLI headless (`claude -p`) in a working directory.
 // The model process gets a scrubbed environment: no GH_TOKEN, GITHUB_TOKEN or ANTHROPIC_* variables.
 import { run as realRun, scrubbedEnv } from "../lib/exec.mjs";
-import { isQuotaText } from "../lib/guard.mjs";
+import { isQuotaText, parseQuotaReset } from "../lib/guard.mjs";
 
 /** Always-allowed built-in tools. Bash is only added through the repo allowlist. */
 export const BASE_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"];
@@ -138,7 +138,7 @@ export function parseClaudeJson(stdout) {
  * Run claude headless.
  * @param {object} opts see buildArgv, plus cwd, timeoutMs, claudeBin
  * @param {object} [deps] { run, claudeBin, isQuotaText, env }
- * @returns {Promise<{ok:boolean, text:string, costUsd:number, turns:number, sessionId:string|null, quota:boolean, subtype:string|null, timedOut:boolean, code:number, raw:object|null}>}
+ * @returns {Promise<{ok:boolean, text:string, costUsd:number, turns:number, sessionId:string|null, quota:boolean, quotaResetAt:string|null, subtype:string|null, timedOut:boolean, code:number, raw:object|null}>}
  */
 export async function runClaude(opts, deps = {}) {
   const run = deps.run || realRun;
@@ -167,6 +167,7 @@ export async function runClaude(opts, deps = {}) {
     turns: Number(raw?.num_turns) || 0,
     sessionId: raw?.session_id || null,
     quota,
+    quotaResetAt: quota ? parseQuotaReset(`${text}\n${res.stderr || ""}`) : null,
     subtype: raw?.subtype || null,
     timedOut: Boolean(res.timedOut),
     code: res.code,

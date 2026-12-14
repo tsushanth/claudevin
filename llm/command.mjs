@@ -9,7 +9,7 @@
 // The child gets the scrubbed base environment (PATH, HOME, ...) plus ONLY the variables named in
 // providerCfg.pass_env. No GitHub token is ever forwarded.
 import { run as realRun, scrubbedEnv } from "../lib/exec.mjs";
-import { isQuotaText } from "../lib/guard.mjs";
+import { isQuotaText, parseQuotaReset } from "../lib/guard.mjs";
 
 /** Roles that must not modify the working tree. */
 export const READONLY_ROLES = ["review", "lesson", "wiki", "plan", "research"];
@@ -124,13 +124,15 @@ export async function run(opts, providerCfg, deps = {}) {
   const stdout = clean(tail(res.stdout, TAIL_BYTES));
   const stderr = clean(res.stderr).slice(-STDERR_CHARS);
   const ok = res.code === 0 && !res.timedOut;
+  const quota = !ok && Boolean(quotaCheck(`${stdout}\n${stderr}`));
   return {
     ok,
     text: stdout.trim(),
     costUsd: 0,
     turns: 0,
     sessionId: null,
-    quota: !ok && Boolean(quotaCheck(`${stdout}\n${stderr}`)),
+    quota,
+    quotaResetAt: quota ? parseQuotaReset(`${stdout}\n${stderr}`) : null,
     subtype: ok ? "success" : res.timedOut ? "timeout" : "error",
     timedOut: Boolean(res.timedOut),
     code: res.code,

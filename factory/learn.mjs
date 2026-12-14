@@ -262,7 +262,7 @@ export async function retro({ events = [], tasks = [], deps = {} } = {}) {
           deps.claudeDeps,
         );
         if (run.quota) {
-          guard.setQuotaPause?.(deps.quotaPauseHours || 6);
+          guard.setQuotaPause?.(deps.quotaPauseHours || 6, { resetAt: run.quotaResetAt });
           modelStatus = "skipped_quota";
         } else if (!run.ok || !String(run.text || "").trim()) {
           modelStatus = "skipped_failed";

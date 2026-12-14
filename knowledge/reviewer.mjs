@@ -305,7 +305,7 @@ export async function reviewPr(task, deps = {}) {
     costUsd = run.costUsd || 0;
     turns = run.turns || 0;
     if (run.quota) {
-      (deps.setQuotaPause || realSetQuotaPause)(deps.quotaPauseHours || 6);
+      (deps.setQuotaPause || realSetQuotaPause)(deps.quotaPauseHours || 6, { resetAt: run.quotaResetAt });
       modelStatus = "skipped_quota";
     } else if (!run.ok) {
       modelStatus = "skipped_failed";

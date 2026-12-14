@@ -208,7 +208,7 @@ export async function captureLesson(task, deps = {}) {
 
   const stats = { cost_usd: run.costUsd || 0, turns: run.turns || 0, duration_ms: Date.now() - started };
   if (run.quota) {
-    (deps.setQuotaPause || realSetQuotaPause)(deps.quotaPauseHours || 6);
+    (deps.setQuotaPause || realSetQuotaPause)(deps.quotaPauseHours || 6, { resetAt: run.quotaResetAt });
     return baseResult("failed", { ...stats, notes: "quota or rate limit hit, lesson capture skipped" });
   }
   if (!run.ok) return baseResult("failed", { ...stats, notes: "claude run failed" });

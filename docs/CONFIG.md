@@ -35,7 +35,7 @@ Loading fails with a message naming the bad field if the file is missing, not va
 | `max_runs_per_day` | 6 | Runs started per local day. Also checked when the router enqueues. `review` and `lesson` tasks (cheap follow-ups to PRs) do not count; they stop at 4 times this number per day. |
 | `max_turns` | 40 | Claude turn cap per run. |
 | `timeout_min` | 20 | Wall clock limit per run, in minutes. |
-| `quota_pause_hours` | 6 | How long to stop starting runs after a usage or rate limit message. |
+| `quota_pause_hours` | 6 | How long to stop starting runs after a usage or rate limit message that states no reset time. When the message states one ("resets Dec 14 at 11am (America/Los_Angeles)"), the pause ends one minute after that time instead. |
 
 ## repos["owner/name"]
 
