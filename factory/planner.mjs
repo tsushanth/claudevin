@@ -587,7 +587,7 @@ export async function planGoals({ repo, repoCfg = {}, deps = {} }) {
       );
       cost += run.costUsd || 0;
       if (run.quota) {
-        d.setQuotaPause(deps.quotaPauseHours || 6);
+        d.setQuotaPause(deps.quotaPauseHours || 6, { resetAt: run.quotaResetAt });
         return out("skipped", "quota_hit_while_planning", { cost_usd: cost });
       }
       if (!run.ok) {

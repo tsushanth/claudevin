@@ -402,7 +402,7 @@ export async function runTask(task, deps = {}) {
     spent = usage;
 
     if (run.quota) {
-      d.guard.setQuotaPause(cfgLimits.quota_pause_hours ?? 6);
+      d.guard.setQuotaPause(cfgLimits.quota_pause_hours ?? 6, { resetAt: run.quotaResetAt });
       const requeue = (task.attempt || 0) + 1 < MAX_QUOTA_ATTEMPTS;
       if (requeue) d.queue.requeue(task.id);
       return done({ ...usage, outcome: "failed", branch, requeued: requeue, notes: `quota or rate limit hit; new runs paused${requeue ? ", task requeued" : ", out of attempts"}` });

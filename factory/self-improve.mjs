@@ -428,7 +428,7 @@ export async function proposeImprovements({ repo, repoCfg = {}, deps = {}, force
     }
   };
   if (run?.quota) {
-    d.setQuotaPause(deps.quotaPauseHours || 6);
+    d.setQuotaPause(deps.quotaPauseHours || 6, { resetAt: run.quotaResetAt });
     event({ ok: false, reason: "quota" });
     return { proposal_path: null, status: "skipped_quota" };
   }

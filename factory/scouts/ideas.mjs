@@ -746,7 +746,7 @@ async function scanIdeas({ repo, repoCfg = {}, deps = {} }) {
   };
 
   if (run?.quota) {
-    d.setQuotaPause(deps.quotaPauseHours || 6);
+    d.setQuotaPause(deps.quotaPauseHours || 6, { resetAt: run.quotaResetAt });
     return fail("quota");
   }
   if (!run || !run.ok) return fail("run_failed");
