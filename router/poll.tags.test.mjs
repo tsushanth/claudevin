@@ -448,3 +448,28 @@ test("a tested PR that the merge gate leaves to a person (high risk, dependencie
   assert.deepEqual(tagsOf(w), ["cv:needs-owner"]);
   assert.match(events().at(-1).reason, /a person merges this/);
 });
+
+test("tags are still kept while the quota is paused or the daily cap is reached; nothing is enqueued", async () => {
+  const blockers = {
+    quota: (w, config) => pollOnce({ config, gh: w.gh, now: () => T0, quotaPaused: () => ({ paused: true, until: "2026-12-15T00:00:00Z" }) }),
+    cap: (w, config) => pollOnce({ config: { ...config, limits: { ...config.limits, max_runs_per_day: 0 } }, gh: w.gh, now: () => T0 }),
+  };
+  for (const [name, run] of Object.entries(blockers)) {
+    st.cleanup();
+    st = useTempState(); // each case starts from an empty router state
+    const w = world();
+    addPr(w);
+    addReview(w, 5, SHA1);
+    addRecord(w, 5, SHA1, "fail");
+    const merged = addPr(w, { n: 7, ref: "claude/m", labels: ["cv:ready-to-merge"] });
+    Object.assign(merged, { state: "closed", merged_at: "2026-12-14T09:50:00Z", closed_at: "2026-12-14T09:50:00Z" });
+    const r = await run(w, mkConfig({ autofix: AUTOFIX_ON }));
+    assert.deepEqual(tagsOf(w), ["cv:needs-fix"], name);
+    assert.deepEqual(merged.labels.map((l) => l.name), ["cv:merged"], name);
+    assert.deepEqual(r.enqueued, [], name);
+    assert.equal(queue.list().length, 0, name);
+    // Once there is room again the fix task is created: nothing was lost.
+    await poll(w, mkConfig({ autofix: AUTOFIX_ON }));
+    assert.equal(fixTasks().length, 1, name);
+  }
+});

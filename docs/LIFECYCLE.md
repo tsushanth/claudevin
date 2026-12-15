@@ -41,6 +41,8 @@ author is in `allowed_actors` and whose head is in the same repo, it derives the
 label is added, extra ones are removed, a stale one is replaced. Other labels are left alone.
 
 - It only labels. It never enqueues work, merges, marks a PR ready or approves.
+- It keeps running while the daily run cap is reached or the quota is paused: labels cost no model run, and test workers
+  and the merge gate go on working then.
 - A PR is read again when its head commit or `updated_at` changed, and otherwise every 6 hours, to catch what does not
   touch the PR: a CI run that finished, or a conflict that appeared because the default branch moved.
 - A PR whose facts cannot be read on this poll (GitHub has not computed mergeability yet, the checks are unreadable)
