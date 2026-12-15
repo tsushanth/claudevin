@@ -473,3 +473,22 @@ test("tags are still kept while the quota is paused or the daily cap is reached;
     assert.equal(fixTasks().length, 1, name);
   }
 });
+
+test("a passing test does not make a PR ready when the gate still counts a review finding that no worker will fix", async () => {
+  const w = world();
+  addPr(w);
+  // The router leaves this to a test (it only says nothing was built), but the gate never forgives a bullet this long.
+  const longDoubt = "Nothing has been compiled or tested because the agent's Bash calls were denied. " + "Check that the screen and the view model still agree on the state names after this change. ".repeat(5);
+  addReview(w, 5, SHA1, [{ severity: "major", file: "src/a.js", note: longDoubt }]);
+  addRecord(w, 5, SHA1, "pass");
+  await poll(w, mkConfig({ autofix: AUTOFIX_ON }));
+  assert.deepEqual(tagsOf(w), ["cv:needs-owner"]);
+  assert.equal(fixTasks().length, 0, "the fix loop leaves it alone, so a person has to see it");
+  assert.match(events().at(-1).reason, /not settled by it/);
+  const w2 = world();
+  addPr(w2);
+  addReview(w2, 5, SHA1, [{ severity: "major", file: "src/a.js", note: "Nothing has been compiled or tested because the agent's Bash calls were denied." }]);
+  addRecord(w2, 5, SHA1, "pass");
+  await poll(w2, mkConfig({ autofix: AUTOFIX_ON }));
+  assert.deepEqual(tagsOf(w2), ["cv:ready-to-merge"], "a finding the record answers is forgiven, as by the gate");
+});

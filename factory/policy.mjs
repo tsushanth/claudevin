@@ -609,6 +609,24 @@ export function pickHarnessReview(reviews, { allowedActors = [], headSha = "" } 
 }
 
 /**
+ * Findings the verified rung still counts against a PR: Blockers, and Majors it does not forgive against this
+ * verification (same arithmetic as mayAutoMergeVerified). For callers that must agree with the gate without running it,
+ * such as the PR tag keeper. A missing or non-numeric count counts as one finding, as on the medium rungs.
+ * @param {ReturnType<typeof pickHarnessReview>} review
+ * @param {{state:string, build_settled?:boolean}|null} verification from pickVerification
+ * @returns {{blockers:number, majors:number}}
+ */
+export function unforgivenFindings(review, verification) {
+  if (!review) return { blockers: 0, majors: 0 };
+  const blockers = Number.isInteger(review.blockers) ? review.blockers : 1;
+  if (!Number.isInteger(review.majors)) return { blockers, majors: 1 };
+  const recordOk = verification?.state === "valid";
+  const env = recordOk && Number.isInteger(review.env_majors) && review.env_majors > 0 ? Math.min(review.env_majors, review.majors) : 0;
+  const build = recordOk && verification.build_settled === true && Number.isInteger(review.build_majors) && review.build_majors > 0 ? Math.min(review.build_majors, review.majors - env) : 0;
+  return { blockers, majors: Math.max(0, review.majors - env - build) };
+}
+
+/**
  * Whether any human left a standing CHANGES_REQUESTED review (latest state per reviewer).
  * @param {object[]} reviews
  * @returns {boolean}
