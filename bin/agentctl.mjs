@@ -26,6 +26,7 @@ commands:
   report [--out <file>]          write the HTML report
   pause <hours>                  stop starting new runs for N hours
   resume                         clear a pause
+  deployed <owner/repo> [--through <pr>]  record a deploy: that repo's merged PRs go from cv:merged to cv:deployed (deploys nothing)
   config-check                   validate config, gh login and the claude binary
   factory [--once]               run the factory tick (scouts, planner, release policy, learning)
   factory status                 show weights, open proposals and the last tick
@@ -306,6 +307,27 @@ async function cmdCancel(args, io) {
     return 1;
   }
   io.out(`cancelled ${task.id} (now skipped; the same trigger will not re-enqueue for 24h)`);
+  return 0;
+}
+
+async function cmdDeployed(args, io) {
+  const { positional, flags } = parseArgs(args, { through: "string" });
+  if (positional.length !== 1 || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(positional[0])) throw new UsageError("deployed needs exactly one <owner/repo>");
+  const repo = positional[0];
+  let through = null;
+  if (flags.through !== undefined) {
+    through = Number(flags.through);
+    if (!Number.isInteger(through) || through < 1) throw new UsageError("--through needs a pull request number");
+  }
+  const { loadConfig } = await loadModule("lib/config.mjs", io);
+  const rc = loadConfig().repos?.[repo];
+  if (!rc || rc.enabled === false) throw new CtlError(`${repo} is not an enabled repo in the config`);
+  if (!rc.pr_tags?.enabled) throw new CtlError(`${repo} does not use PR state tags (pr_tags.enabled is off)`);
+  const { markDeployed } = await loadModule("lib/pr-deploy.mjs", io);
+  const ledger = await loadModule("lib/ledger.mjs", io);
+  const { marked, left } = await markDeployed({ repo, through }, { appendEvent: ledger.appendEvent });
+  io.out(marked.length ? `recorded as deployed: ${marked.map((n) => `#${n}`).join(", ")}` : "nothing to record: no merged pull request carries cv:merged");
+  if (left.length) io.out(`left as cv:merged (merged after #${through}): ${left.map((n) => `#${n}`).join(", ")}`);
   return 0;
 }
 
@@ -611,6 +633,8 @@ export async function main(argv, overrides = {}) {
         return await cmdPause(rest, io);
       case "resume":
         return await cmdResume(rest, io);
+      case "deployed":
+        return await cmdDeployed(rest, io);
       case "config-check":
         return await cmdConfigCheck(rest, io);
       case "factory":
