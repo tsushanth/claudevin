@@ -12,7 +12,7 @@ import { playbookFromLabels } from "../knowledge/playbooks.mjs";
 import { isLightKind } from "../lib/ledger.mjs";
 import { scanForSecrets } from "../lib/guard.mjs";
 import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec, buildTestFailureSpec } from "./autofix.mjs";
-import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport, classifyRisk, classifyChange } from "../factory/policy.mjs";
+import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport, classifyRisk, classifyChange, pickHarnessReview, unforgivenFindings } from "../factory/policy.mjs";
 import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS, capTagsOn, capTagFor, CAP_STYLE, TEST_STATES, closedTagPlan } from "../lib/pr-state.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
@@ -728,10 +728,11 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
       };
       const ownerLabelled = labels.some((l) => OWNER_LABELS.includes(l.toLowerCase()));
       let unreadable = null;
+      let reviews = [];
       if (!ownerLabelled) {
         if (facts.reviewerEnabled) {
           // Only a review by an allowed login counts: anyone can paste the marker.
-          const reviews = await github.listReviews(repo, n, ghDeps);
+          reviews = await github.listReviews(repo, n, ghDeps);
           const marked = (reviews || []).filter((r) => typeof r.body === "string" && r.body.includes(REVIEW_MARKER) && isAllowed(r.user?.login, rc.allowed_actors));
           const review = marked[marked.length - 1] || null;
           facts.reviewCurrent = Boolean(review && review.commit_id === sha);
@@ -753,7 +754,13 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
           }
           if (!unreadable) {
             const comments = await github.listIssueComments(repo, n, ghDeps);
-            facts.verification = pickVerification(comments, { allowedActors: rc.allowed_actors, headSha: sha }).state;
+            const verification = pickVerification(comments, { allowedActors: rc.allowed_actors, headSha: sha });
+            facts.verification = verification.state;
+            if (facts.verification === "valid" && facts.reviewerEnabled) {
+              // Agree with the merge gate: it forgives only findings a test answers.
+              const left = unforgivenFindings(pickHarnessReview(reviews, { allowedActors: rc.allowed_actors, headSha: sha }), verification);
+              facts.unsettledFindings = left.blockers + left.majors;
+            }
             if (facts.verification === "valid") {
               // The same classification the merge gate applies: such a change never merges without a person.
               const files = (await github.getPullFiles(repo, n, ghDeps)) || [];
