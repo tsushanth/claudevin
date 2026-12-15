@@ -85,7 +85,7 @@ Config (per repo, all keys optional; the block can be left out entirely):
   "max_attempts_per_pr": 2,
   "max_per_day": 10,
   "only_agent_branches": true,
-  "actions": ["review_findings", "conflicts", "failing_checks"]
+  "actions": ["review_findings", "conflicts", "failing_checks", "test_failures"]
 }
 ```
 
@@ -149,7 +149,9 @@ Priorities (higher is claimed first): comment 7, issue 5, review 4, schedule 3, 
 
 ## PR state tags
 
-With `pr_tags.enabled` on a repo, each poll also makes every open agent PR carry exactly one `cv:<state>` label, derived from the review, verification records, checks and fix attempts for the head commit. It only labels. See [LIFECYCLE.md](LIFECYCLE.md). Skip reasons: `pr_tags_deferred` (facts not readable yet, or the per-poll write cap), `pr_tags_error`.
+With `pr_tags.enabled` on a repo, each poll also makes every open agent PR carry exactly one `cv:<state>` label, derived from the review, verification records, checks and fix attempts for the head commit. With `pr_tags.test_capability` set, a PR waiting for a test also carries `cap:<capability>`. It only labels. See [LIFECYCLE.md](LIFECYCLE.md). Skip reasons: `pr_tags_deferred` (facts not readable yet, or the per-poll write cap), `pr_tags_error`.
+
+The fix loop's `test_failures` action depends on it: when the tag keeper has seen a verification record that says `fail` for the head commit, the loop enqueues one follow-up task (dedupe `autofix:<repo>#<pr>:<head sha>:test`) whose text quotes the test machine's report inside a fence. It counts against the same `max_attempts_per_pr` and `max_per_day` as the other actions. Without `pr_tags` on the repo the action does nothing.
 
 ## State
 

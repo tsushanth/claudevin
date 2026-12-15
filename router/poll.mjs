@@ -11,9 +11,9 @@ import { isoWeekKey, periodKey, shouldRunWeekly } from "./schedules.mjs";
 import { playbookFromLabels } from "../knowledge/playbooks.mjs";
 import { isLightKind } from "../lib/ledger.mjs";
 import { scanForSecrets } from "../lib/guard.mjs";
-import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec } from "./autofix.mjs";
-import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification } from "../factory/policy.mjs";
-import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS } from "../lib/pr-state.mjs";
+import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec, buildTestFailureSpec } from "./autofix.mjs";
+import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport } from "../factory/policy.mjs";
+import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS, capTagsOn, capTagFor, CAP_STYLE, TEST_STATES } from "../lib/pr-state.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
 const AWAITING_LABEL = "awaiting-approval";
@@ -411,6 +411,9 @@ async function fetchChecks(ctx, repo, sha) {
  *   conflicts       the PR conflicts with the default branch (merge the default branch in; dedupe autoconflict:<repo>#<n>:<base sha>)
  *   review_findings the latest claudevin review is for the current head sha and has Blocker/Major findings (autofix:<repo>#<n>:<head sha>)
  *   failing_checks  CI checks failed on the head sha, or the worker's own tests failed (bundled into the autofix task)
+ *   test_failures   a verification record by an allowed actor says `fail` for the head sha (a test machine built or
+ *                   launched it and it failed). Needs pr_tags on the repo: the tag keeper is what reads the records
+ *                   (autofix:<repo>#<n>:<head sha>:test)
  * It never merges, marks ready, approves or labels anything. Caps: max_attempts_per_pr (ever, all actions together)
  * and max_per_day (UTC day, per repo). After a fix is pushed the existing review flow reviews the new head sha, and
  * the loop looks again; it ends when the PR is clean or a cap is hit (one note is then posted on the PR).
@@ -572,6 +575,22 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes, opts = {})
       }
     }
 
+    // 1b. A failed verification of this head (pr_tags must be on: the tag keeper read the records this poll or an
+    // earlier one). Checked before the "already handled" gate below, because the record usually arrives after the
+    // review of the same head was found clean.
+    if (wants("test_failures")) {
+      const tagged = rs.pr_tags?.seen?.[n];
+      const vKey = `v:${n}:${sha}`;
+      if (tagged && tagged.verification === "failed" && String(tagged.key || "").startsWith(`${sha}|`) && !a.seen.includes(vKey)) {
+        const report = failedVerificationReport(await github.listIssueComments(repo, n, ghDeps), { allowedActors: rc.allowed_actors, headSha: sha });
+        if (report) {
+          const spec = buildTestFailureSpec({ number: n, sha, kind: report.kind, text: report.text });
+          await attempt({ pr, action: "test_failures", dedupe: `autofix:${repo}#${n}:${sha}:test`, seenKey: vKey, spec });
+          continue;
+        }
+      }
+    }
+
     // 2. Review findings and failing checks on this head, in one attempt.
     const sKey = `${n}:${sha}`;
     if (a.seen.includes(sKey)) {
@@ -691,7 +710,13 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
     const key = `${sha}|${pr.updated_at || ""}`;
     const prev = t.seen[n];
     const current = stateTagsOn(pr.labels);
-    if (prev && prev.key === key && nowMs - (Number(prev.at) || 0) < TAG_RECHECK_MS && current.length === 1 && current[0] === prev.state) continue;
+    const cap = rc.pr_tags.test_capability || null;
+    const currentCaps = capTagsOn(pr.labels);
+    const capsRight = (state) => {
+      const want = cap && TEST_STATES.includes(state) ? [cap] : [];
+      return currentCaps.length === want.length && currentCaps.every((c) => want.includes(c));
+    };
+    if (prev && prev.key === key && nowMs - (Number(prev.at) || 0) < TAG_RECHECK_MS && current.length === 1 && current[0] === prev.state && capsRight(prev.state)) continue;
     try {
       const labels = (pr.labels || []).map((l) => String(typeof l === "string" ? l : l?.name || ""));
       const facts = {
@@ -737,7 +762,7 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
         continue;
       }
       const { state, reason } = derivePrState(facts);
-      if (!(current.length === 1 && current[0] === state)) {
+      if (!(current.length === 1 && current[0] === state) || !capsRight(state)) {
         const budget = ctx.tagBudget || { left: Infinity };
         if (budget.left <= 0) {
           result.skipped.push({ reason: "pr_tags_deferred", repo, number: n, why: "write_cap" });
@@ -753,9 +778,20 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
           await github.addLabel(repo, n, tagFor(state), ghDeps);
         }
         for (const old of current) if (old !== state) await github.removeLabel(repo, n, tagFor(old), ghDeps);
-        ledger.appendEvent({ type: "pr_tag_set", repo, pr_number: n, head_sha: sha, from: current, to: state, reason });
+        // The capability label: present exactly while the PR waits for a test.
+        const wantCap = cap && TEST_STATES.includes(state) ? cap : null;
+        if (wantCap && !currentCaps.includes(wantCap)) {
+          if (!Array.isArray(t.caps)) t.caps = [];
+          if (!t.caps.includes(wantCap)) {
+            await github.ensureLabel(repo, { name: capTagFor(wantCap), ...CAP_STYLE }, ghDeps);
+            t.caps.push(wantCap);
+          }
+          await github.addLabel(repo, n, capTagFor(wantCap), ghDeps);
+        }
+        for (const old of currentCaps) if (old !== wantCap) await github.removeLabel(repo, n, capTagFor(old), ghDeps);
+        if (!(current.length === 1 && current[0] === state)) ledger.appendEvent({ type: "pr_tag_set", repo, pr_number: n, head_sha: sha, from: current, to: state, reason });
       }
-      t.seen[n] = { key, at: nowMs, state };
+      t.seen[n] = { key, at: nowMs, state, ...(facts.verification ? { verification: facts.verification } : {}) };
     } catch (err) {
       result.skipped.push({ reason: "pr_tags_error", repo, number: n, error: String(err?.message || err).slice(0, 200) });
     }
@@ -961,9 +997,10 @@ export async function pollOnce(deps = {}) {
       await pollIssues(ctx, repo, rc, rs, result);
       await pollComments(ctx, repo, rc, rs, result, prefixes, startedAt);
       await pollReviewComments(ctx, repo, rc, rs, result, prefixes, startedAt);
+      // Tags first: the fix loop below reads what the tag keeper learned about verification records.
+      await pollPrTags(ctx, repo, rc, rs, result, prefixes);
       await pollReviewAutofix(ctx, repo, rc, rs, result, prefixes);
       await pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt);
-      await pollPrTags(ctx, repo, rc, rs, result, prefixes);
       await pollWiki(ctx, repo, rc, rs, result, startedAt);
       await pollSchedules(ctx, repo, rc, rs, result, startedAt);
       // Advance the watermark only when nothing was deferred by cap or quota.
