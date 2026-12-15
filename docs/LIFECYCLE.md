@@ -3,8 +3,8 @@
 Every open agent PR carries exactly one `cv:<state>` label. The label says which worker acts next, so a person or a
 worker can list PRs by state with a plain label filter.
 
-This page describes what exists today (the tags and the tag keeper). Workers that pick PRs up by tag, the handoff of a
-failed test to the fix worker, and the tags of merged PRs are planned and not built yet.
+This page describes what exists today: the tags, the tag keeper, the capability label, and the handoff of a failed
+test to the fix worker. Tags on merged PRs are planned and not built yet.
 
 ## The tags
 
@@ -50,3 +50,37 @@ label is added, extra ones are removed, a stale one is replaced. Other labels ar
 - Every change is written to the ledger as `pr_tag_set` with `from`, `to`, `reason` and the head sha.
 
 State is kept in `router.json` under `pr_tags` per repo.
+
+## Capability labels
+
+A test needs a machine that can run it. Name what a repo's tests need:
+
+```json
+"pr_tags": { "enabled": true, "test_capability": "android-phone" }
+```
+
+While a PR of that repo is `cv:needs-test` or `cv:testing` it also carries `cap:android-phone`, and the tag keeper
+removes that label when the PR leaves those states. A test worker lists the open PRs carrying `cv:needs-test` and a
+`cap:` label it can serve, so a phone test never lands on a machine without a phone, and a machine becomes useful by
+running a worker that declares what it has.
+
+## What a test worker does
+
+A test worker is any scheduled job on a machine with the capability. claudevin does not run it. Per PR it should:
+
+1. Claim: replace `cv:needs-test` with `cv:testing`. The tag keeper keeps that label while the PR still waits for a test.
+2. Build and run the head commit.
+3. Post a verification record for the exact commit it tested (`bin/verify-record.mjs`, see `docs/AUTONOMY.md`).
+4. Move the label: `cv:ready-to-merge` after a pass, `cv:needs-fix` after a fail. If it could not test at all (no
+   device, no disk, a timeout, a default branch that does not build either), post no record and put `cv:needs-test`
+   back.
+
+The tag keeper corrects the label on its next pass if the worker did not move it, since the record is what counts.
+
+## A failed test goes to the fix worker
+
+With `test_failures` in the fix loop's actions (it is by default) and `pr_tags` on, a `fail` record for the head commit
+makes the router enqueue one follow-up task for the author agent. The task quotes the test machine's report inside a
+fence. The fix is a new commit, so the PR goes back to `cv:needs-review` and then to `cv:needs-test`, and is tested
+again. The attempts count against `review_autofix.max_attempts_per_pr`; when they are used up the PR goes to
+`cv:needs-owner`.

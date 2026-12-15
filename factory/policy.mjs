@@ -429,6 +429,27 @@ export function pickVerification(comments, { allowedActors = [], headSha = "" } 
   };
 }
 
+/**
+ * The report of the failed verification of the CURRENT head sha: the text after the marker line of the newest failing
+ * record by an allowed actor, when that kind's latest record for the head is a fail (same rule as pickVerification).
+ * @param {object[]} comments GitHub issue comments
+ * @param {{allowedActors:string[], headSha:string}} opts
+ * @returns {{kind:string, text:string}|null}
+ */
+export function failedVerificationReport(comments, { allowedActors = [], headSha = "" } = {}) {
+  const head = String(headSha).toLowerCase();
+  const current = (Array.isArray(comments) ? comments : [])
+    .map((c, i) => ({ c, i, rec: allowedActors.includes(c?.user?.login) ? parseVerificationRecord(c?.body) : null }))
+    .filter((x) => x.rec && x.rec.sha === head);
+  const when = (x) => String(x.c.updated_at || x.c.created_at || "");
+  const latest = new Map();
+  for (const x of current.sort((a, b) => when(a).localeCompare(when(b)) || a.i - b.i)) latest.set(x.rec.kind, x);
+  const failed = [...latest.values()].filter((x) => x.rec.result === "fail").at(-1);
+  if (!failed) return null;
+  const text = String(failed.c.body || "").replace(/\r\n?/g, "\n").trimStart().split("\n").slice(1).join("\n").trim();
+  return { kind: failed.rec.kind, text };
+}
+
 /** True when a record comment has the build sentence as a whole line after its marker line. */
 function recordStatesBuild(body) {
   const lines = String(body || "").replace(/\r\n?/g, "\n").trimStart().split("\n").slice(1);
