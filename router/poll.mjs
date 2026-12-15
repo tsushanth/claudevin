@@ -13,7 +13,7 @@ import { isLightKind } from "../lib/ledger.mjs";
 import { scanForSecrets } from "../lib/guard.mjs";
 import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec, buildTestFailureSpec } from "./autofix.mjs";
 import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport } from "../factory/policy.mjs";
-import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS, capTagsOn, capTagFor, CAP_STYLE, TEST_STATES } from "../lib/pr-state.mjs";
+import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS, capTagsOn, capTagFor, CAP_STYLE, TEST_STATES, closedTagPlan } from "../lib/pr-state.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
 const AWAITING_LABEL = "awaiting-approval";
@@ -883,6 +883,30 @@ async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
     const ref = { repo, number: n };
     const endMs = Date.parse(pr.merged_at || pr.closed_at || "") || 0;
     if (endMs < sinceMs) continue;
+    // PR state tags (docs/LIFECYCLE.md): a merged PR carries cv:merged until it is recorded as deployed; a PR closed
+    // without merging carries no cv: tag. This covers merges by the harness and by a person alike.
+    if (rc.pr_tags?.enabled) {
+      const plan = closedTagPlan({ merged: Boolean(pr.merged_at), labels: pr.labels });
+      const budget = ctx.tagBudget || { left: Infinity };
+      if ((plan.add.length || plan.remove.length) && budget.left > 0) {
+        budget.left -= 1;
+        try {
+          const t = tagState(rs);
+          for (const l of plan.add) {
+            if (!Array.isArray(t.labels)) t.labels = [];
+            if (!t.labels.includes("merged")) {
+              await github.ensureLabel(repo, { name: l, ...TAG_STYLE.merged }, ghDeps);
+              t.labels.push("merged");
+            }
+            await github.addLabel(repo, n, l, ghDeps);
+          }
+          for (const l of plan.remove) await github.removeLabel(repo, n, l, ghDeps);
+          await ledger.appendEvent({ type: "pr_tag_set", repo, pr_number: n, head_sha: pr.head?.sha || null, from: plan.remove, to: pr.merged_at ? "merged" : "closed", reason: pr.merged_at ? "the pull request was merged" : "the pull request was closed without merging" });
+        } catch (err) {
+          result.skipped.push({ reason: "pr_tags_error", repo, number: n, error: String(err?.message || err).slice(0, 200) });
+        }
+      }
+    }
     if (pr.merged_at) {
       if (!rs.merged.includes(n)) {
         await ledger.appendEvent({ type: "pr_merged", repo, pr_number: n, pr_url: pr.html_url, branch: pr.head.ref });

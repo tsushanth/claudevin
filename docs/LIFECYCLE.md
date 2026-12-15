@@ -3,8 +3,8 @@
 Every open agent PR carries exactly one `cv:<state>` label. The label says which worker acts next, so a person or a
 worker can list PRs by state with a plain label filter.
 
-This page describes what exists today: the tags, the tag keeper, the capability label, and the handoff of a failed
-test to the fix worker. Tags on merged PRs are planned and not built yet.
+This page describes what exists today: the tags, the tag keeper, the capability label, the handoff of a failed test
+to the fix worker, and the tags of merged PRs.
 
 ## The tags
 
@@ -84,3 +84,24 @@ makes the router enqueue one follow-up task for the author agent. The task quote
 fence. The fix is a new commit, so the PR goes back to `cv:needs-review` and then to `cv:needs-test`, and is tested
 again. The attempts count against `review_autofix.max_attempts_per_pr`; when they are used up the PR goes to
 `cv:needs-owner`.
+
+## Merged and deployed
+
+A closed PR keeps a record of where it ended:
+
+| Label | Meaning |
+| --- | --- |
+| `cv:merged` | merged, and not recorded as deployed yet. Set by the router on its next poll, whoever merged (the harness or a person) |
+| `cv:deployed` | merged, and someone recorded a deploy that includes it |
+
+A merged PR loses its open-state label and its `cap:` label. A PR closed without merging loses every `cv:` label.
+So "what is merged but not shipped" is the label filter `cv:merged`.
+
+The harness never deploys a medium-risk change (`docs/AUTONOMY.md`). After you ship the default branch, record it:
+
+```
+agentctl deployed <owner/repo>                 every PR merged so far
+agentctl deployed <owner/repo> --through 41    PRs merged up to and including #41, for a deploy of an older commit
+```
+
+The command only moves labels from `cv:merged` to `cv:deployed` and writes `pr_tag_set` ledger events. It deploys nothing.

@@ -76,7 +76,7 @@ function world() {
       return ok({});
     }
     if (rest === "/issues" || rest === "/issues/comments" || rest === "/pulls/comments") return ok([]);
-    if (rest === "/pulls") return ok(w.pulls.filter((p) => p.state === "open"));
+    if (rest === "/pulls") return ok(w.pulls.filter((p) => p.state === (new URLSearchParams(raw.split("?")[1] || "").get("state") || "open")));
     if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/))) return ok(w.reviews[m[1]] || []);
     if ((m = rest.match(/^\/issues\/(\d+)\/comments$/))) return ok(w.comments[m[1]] || []);
     if ((m = rest.match(/^\/pulls\/(\d+)$/))) {
@@ -401,4 +401,38 @@ test("a failed test spends fix attempts like any other fix, and the PR goes to t
   await poll(w, cfg);
   assert.deepEqual(tagsOf(w), ["cv:needs-owner"]);
   assert.equal(fixTasks().filter((t) => t.dedupe_key.includes(SHA2)).length, 0, "no second attempt beyond the cap");
+});
+
+// ---- closed pull requests
+
+test("a merged PR gets cv:merged and loses its open-state and capability tags; a PR closed unmerged loses every cv: tag", async () => {
+  const w = world();
+  const merged = addPr(w, { n: 7, labels: ["cv:ready-to-merge", "cap:android-phone", "bug"] });
+  Object.assign(merged, { state: "closed", merged_at: "2026-12-14T09:50:00Z", closed_at: "2026-12-14T09:50:00Z" });
+  const byHand = addPr(w, { n: 8, ref: "claude/y" });
+  Object.assign(byHand, { state: "closed", merged_at: "2026-12-14T09:55:00Z", closed_at: "2026-12-14T09:55:00Z" });
+  const dropped = addPr(w, { n: 9, ref: "claude/z", labels: ["cv:needs-fix", "cap:node"] });
+  Object.assign(dropped, { state: "closed", merged_at: null, closed_at: "2026-12-14T09:56:00Z" });
+  const cfg = mkConfig();
+  await poll(w, cfg);
+  const names = (pr) => pr.labels.map((l) => l.name).sort();
+  assert.deepEqual(names(merged), ["bug", "cv:merged"]);
+  assert.deepEqual(names(byHand), ["cv:merged"], "a PR merged by a person is tagged too");
+  assert.deepEqual(names(dropped), []);
+  assert.deepEqual(events().filter((e) => e.to === "merged").map((e) => e.pr_number).sort(), [7, 8]);
+  const writes = w.writes.length;
+  await poll(w, cfg);
+  assert.equal(w.writes.length, writes, "nothing more to change on the next poll");
+  // Recorded as deployed: the keeper leaves it alone.
+  merged.labels = [{ name: "cv:deployed" }];
+  await poll(w, cfg);
+  assert.deepEqual(names(merged), ["cv:deployed"]);
+});
+
+test("closed PRs are left alone when pr_tags is off", async () => {
+  const w = world();
+  const merged = addPr(w, { n: 7, labels: ["cv:ready-to-merge"] });
+  Object.assign(merged, { state: "closed", merged_at: "2026-12-14T09:50:00Z", closed_at: "2026-12-14T09:50:00Z" });
+  await poll(w, mkConfig({ tags: false }));
+  assert.deepEqual(merged.labels.map((l) => l.name), ["cv:ready-to-merge"]);
 });
