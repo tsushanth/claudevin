@@ -12,7 +12,8 @@ import { playbookFromLabels } from "../knowledge/playbooks.mjs";
 import { isLightKind } from "../lib/ledger.mjs";
 import { scanForSecrets } from "../lib/guard.mjs";
 import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec } from "./autofix.mjs";
-import { normalizeChecks, parseReviewBody, parseTestsMarker } from "../factory/policy.mjs";
+import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification } from "../factory/policy.mjs";
+import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS } from "../lib/pr-state.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
 const AWAITING_LABEL = "awaiting-approval";
@@ -127,6 +128,8 @@ async function buildCtx(deps) {
     ghDeps,
     api,
     maxRunsPerDay: d.config.limits?.max_runs_per_day ?? 6,
+    // PRs the tag keeper may relabel in one poll, over all repos (GitHub limits content-creating requests per hour).
+    tagBudget: { left: Number.isInteger(d.maxTagWritesPerPoll) ? d.maxTagWritesPerPoll : MAX_TAG_WRITES_PER_POLL },
   };
 }
 
@@ -639,6 +642,126 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes, opts = {})
   }
 }
 
+// A PR whose head and updated_at did not change is looked at again after this long, to catch what does not touch the
+// PR itself: a CI run that finished, or a conflict that appeared because the default branch moved.
+const TAG_RECHECK_MS = 6 * 60 * 60 * 1000;
+// A first run over a few hundred open PRs would otherwise send several hundred label writes at once. The rest are
+// picked up by the following polls.
+const MAX_TAG_WRITES_PER_POLL = 40;
+
+function tagState(rs) {
+  const t = (rs.pr_tags = rs.pr_tags && typeof rs.pr_tags === "object" ? rs.pr_tags : {});
+  if (!t.seen || typeof t.seen !== "object") t.seen = {};
+  return t;
+}
+
+/**
+ * Tag keeper (`pr_tags.enabled`, off by default; docs/LIFECYCLE.md). Gives every open agent PR exactly one `cv:<state>`
+ * label saying which worker acts next: needs-review, needs-fix, needs-test, testing, ready-to-merge or needs-owner.
+ * The state comes from derivePrState over facts bound to the head commit (the harness review, verification records by
+ * allowed actors, checks, mergeability, fix attempts), so a label that is missing, doubled, stale after a push or added
+ * by hand is corrected here. It only labels: it never enqueues, merges, marks ready or approves, and the merge gate
+ * does not read these labels.
+ *
+ * A PR is recomputed when its head sha or updated_at changed, or every TAG_RECHECK_MS. A PR whose facts cannot be read
+ * this poll (GitHub has not computed mergeability, checks unreadable) keeps its label and is tried again next poll.
+ * At most MAX_TAG_WRITES_PER_POLL PRs are relabelled per poll over all repos; a label is created in a repo the first
+ * time it is needed there.
+ */
+async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
+  if (!rc.pr_tags?.enabled) return;
+  const { github, ghDeps, ledger } = ctx;
+  const t = tagState(rs);
+  const nowMs = ctx.now().getTime();
+  let open;
+  try {
+    open = await github.listPulls(repo, { state: "open" }, ghDeps);
+  } catch (err) {
+    result.skipped.push({ reason: "pr_tags_error", repo, error: String(err?.message || err).slice(0, 200) });
+    return;
+  }
+  const candidates = (open || []).filter((pr) => pr.head?.sha && pr.head?.repo?.full_name === repo && isAllowed(pr.user?.login, rc.allowed_actors) && agentBranch(pr.head?.ref, prefixes));
+  const openNumbers = new Set(candidates.map((pr) => String(pr.number)));
+  for (const k of Object.keys(t.seen)) if (!openNumbers.has(k)) delete t.seen[k];
+  const attemptsByPr = autofixState(rs).attempts;
+
+  for (const pr of candidates) {
+    const n = pr.number;
+    const sha = pr.head.sha;
+    const key = `${sha}|${pr.updated_at || ""}`;
+    const prev = t.seen[n];
+    const current = stateTagsOn(pr.labels);
+    if (prev && prev.key === key && nowMs - (Number(prev.at) || 0) < TAG_RECHECK_MS && current.length === 1 && current[0] === prev.state) continue;
+    try {
+      const labels = (pr.labels || []).map((l) => String(typeof l === "string" ? l : l?.name || ""));
+      const facts = {
+        labels,
+        reviewerEnabled: Boolean(rc.reviewer?.enabled),
+        autofixEnabled: Boolean(rc.review_autofix?.enabled),
+        attemptsUsed: Number(attemptsByPr[n]) || 0,
+        maxAttempts: rc.review_autofix?.max_attempts_per_pr,
+      };
+      const ownerLabelled = labels.some((l) => OWNER_LABELS.includes(l.toLowerCase()));
+      let unreadable = null;
+      if (!ownerLabelled) {
+        if (facts.reviewerEnabled) {
+          // Only a review by an allowed login counts: anyone can paste the marker.
+          const reviews = await github.listReviews(repo, n, ghDeps);
+          const marked = (reviews || []).filter((r) => typeof r.body === "string" && r.body.includes(REVIEW_MARKER) && isAllowed(r.user?.login, rc.allowed_actors));
+          const review = marked[marked.length - 1] || null;
+          facts.reviewCurrent = Boolean(review && review.commit_id === sha);
+          if (facts.reviewCurrent) facts.actionableFindings = extractBlockingFindings(review.body).filter((x) => !isUnverifiableFinding(x.text)).length;
+        }
+        if (!facts.reviewerEnabled || facts.reviewCurrent) {
+          const full = await github.getPull(repo, n, ghDeps);
+          if (full?.mergeable === null || full?.mergeable === undefined) unreadable = "mergeable_not_computed_yet";
+          else facts.conflicting = full.mergeable === false;
+          if (!unreadable) {
+            let checks = null;
+            try {
+              checks = await fetchChecks(ctx, repo, sha);
+            } catch {
+              checks = null;
+            }
+            if (checks === null) unreadable = "checks_unreadable";
+            else facts.checksFailing = checks.some((c) => c.state === "failure");
+          }
+          if (!unreadable) {
+            const comments = await github.listIssueComments(repo, n, ghDeps);
+            facts.verification = pickVerification(comments, { allowedActors: rc.allowed_actors, headSha: sha }).state;
+          }
+        }
+      }
+      if (unreadable) {
+        result.skipped.push({ reason: "pr_tags_deferred", repo, number: n, why: unreadable });
+        continue;
+      }
+      const { state, reason } = derivePrState(facts);
+      if (!(current.length === 1 && current[0] === state)) {
+        const budget = ctx.tagBudget || { left: Infinity };
+        if (budget.left <= 0) {
+          result.skipped.push({ reason: "pr_tags_deferred", repo, number: n, why: "write_cap" });
+          break;
+        }
+        budget.left -= 1;
+        if (!current.includes(state)) {
+          if (!Array.isArray(t.labels)) t.labels = [];
+          if (!t.labels.includes(state)) {
+            await github.ensureLabel(repo, { name: tagFor(state), ...TAG_STYLE[state] }, ghDeps);
+            t.labels.push(state);
+          }
+          await github.addLabel(repo, n, tagFor(state), ghDeps);
+        }
+        for (const old of current) if (old !== state) await github.removeLabel(repo, n, tagFor(old), ghDeps);
+        ledger.appendEvent({ type: "pr_tag_set", repo, pr_number: n, head_sha: sha, from: current, to: state, reason });
+      }
+      t.seen[n] = { key, at: nowMs, state };
+    } catch (err) {
+      result.skipped.push({ reason: "pr_tags_error", repo, number: n, error: String(err?.message || err).slice(0, 200) });
+    }
+  }
+}
+
 /**
  * One-time scan of every open agent PR (`agentctl autofix-backfill`): the same decisions and the same enqueue path and
  * dedupe keys as the poll, but the per-day cap is ignored for this run (max_attempts_per_pr still applies), and every
@@ -840,6 +963,7 @@ export async function pollOnce(deps = {}) {
       await pollReviewComments(ctx, repo, rc, rs, result, prefixes, startedAt);
       await pollReviewAutofix(ctx, repo, rc, rs, result, prefixes);
       await pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt);
+      await pollPrTags(ctx, repo, rc, rs, result, prefixes);
       await pollWiki(ctx, repo, rc, rs, result, startedAt);
       await pollSchedules(ctx, repo, rc, rs, result, startedAt);
       // Advance the watermark only when nothing was deferred by cap or quota.

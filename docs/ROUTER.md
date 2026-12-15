@@ -147,6 +147,10 @@ Items skipped for these two reasons are not marked as handled, so the next poll 
 
 Priorities (higher is claimed first): comment 7, issue 5, review 4, schedule 3, lesson 2, wiki 1.
 
+## PR state tags
+
+With `pr_tags.enabled` on a repo, each poll also makes every open agent PR carry exactly one `cv:<state>` label, derived from the review, verification records, checks and fix attempts for the head commit. It only labels. See [LIFECYCLE.md](LIFECYCLE.md). Skip reasons: `pr_tags_deferred` (facts not readable yet, or the per-poll write cap), `pr_tags_error`.
+
 ## State
 
 `<stateDir>/router.json` (default `~/.claudevin/router.json`), written atomically (temp file then rename). Per repo: `since` watermark, comment watermark, handled comment ids, handled issue labeling events and update stamps, last wiki ISO week, last period per schedule name, seen merged and closed PR numbers, lessons enqueued, reviewed head sha per PR, and (review auto-fix) attempts per PR, today's count, and the head and base shas already handled. Lists are capped at 500 entries. Delete the file to start fresh; the first poll then looks back 24 hours for comments and 7 days for merged or closed PRs, and picks up every currently labeled open issue.
