@@ -15,7 +15,7 @@ to the fix worker, and the tags of merged PRs.
 | `cv:needs-test` | a test worker | the review for the head commit is clean and no verification record exists for the head commit |
 | `cv:testing` | a test worker, in progress | a test worker set it as its claim. The tag keeper keeps it while the PR would otherwise be `cv:needs-test` |
 | `cv:ready-to-merge` | the merge gate | a verification record by an allowed actor says `pass` for the head commit and nothing above applies |
-| `cv:needs-owner` | a person | the PR carries `hold`, `do-not-merge` or `needs-owner`; or something needs fixing and the fix attempts are used up or the fix loop is off for the repo |
+| `cv:needs-owner` | a person | the PR carries `hold`, `do-not-merge` or `needs-owner`; or something needs fixing and the fix attempts are used up or the fix loop is off for the repo; or the test passed but the merge gate leaves the change to a person (high risk, dependencies, a restricted area, the factory itself) |
 
 Findings that only say "this could not be built or tested" do not send a PR to the fix worker: a model cannot settle
 them, a test can. Such a PR goes to `cv:needs-test`.
