@@ -12,7 +12,7 @@ import { playbookFromLabels } from "../knowledge/playbooks.mjs";
 import { isLightKind } from "../lib/ledger.mjs";
 import { scanForSecrets } from "../lib/guard.mjs";
 import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec, buildTestFailureSpec } from "./autofix.mjs";
-import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport } from "../factory/policy.mjs";
+import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport, classifyRisk, classifyChange } from "../factory/policy.mjs";
 import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS, capTagsOn, capTagFor, CAP_STYLE, TEST_STATES, closedTagPlan } from "../lib/pr-state.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
@@ -754,6 +754,13 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
           if (!unreadable) {
             const comments = await github.listIssueComments(repo, n, ghDeps);
             facts.verification = pickVerification(comments, { allowedActors: rc.allowed_actors, headSha: sha }).state;
+            if (facts.verification === "valid") {
+              // The same classification the merge gate applies: such a change never merges without a person.
+              const files = (await github.getPullFiles(repo, n, ghDeps)) || [];
+              const risk = classifyRisk({ files, repoCfg: rc, expectedFileCount: full.changed_files });
+              const change = classifyChange({ labels: pr.labels, files, risk, title: pr.title });
+              facts.ownerOnly = change.category ? change.reasons.slice(0, 2).join("; ") : null;
+            }
           }
         }
       }

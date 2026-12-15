@@ -39,7 +39,7 @@ function mkConfig({ tags = true, autofix = { enabled: false }, reviewer = true, 
 
 // A fake GitHub that applies label writes, so a second poll sees what the first one did.
 function world() {
-  const w = { pulls: [], reviews: {}, comments: {}, checkRuns: {}, mergeable: {}, repoLabels: [], calls: [], writes: [] };
+  const w = { pulls: [], files: {}, reviews: {}, comments: {}, checkRuns: {}, mergeable: {}, repoLabels: [], calls: [], writes: [] };
   w.gh = async (args, opts = {}) => {
     const line = args.join(" ");
     w.calls.push(line);
@@ -79,6 +79,7 @@ function world() {
     if (rest === "/pulls") return ok(w.pulls.filter((p) => p.state === (new URLSearchParams(raw.split("?")[1] || "").get("state") || "open")));
     if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/))) return ok(w.reviews[m[1]] || []);
     if ((m = rest.match(/^\/issues\/(\d+)\/comments$/))) return ok(w.comments[m[1]] || []);
+    if ((m = rest.match(/^\/pulls\/(\d+)\/files$/))) return ok(w.files[m[1]] || [{ filename: "src/a.js", status: "modified", additions: 3, deletions: 1 }]);
     if ((m = rest.match(/^\/pulls\/(\d+)$/))) {
       const p = w.pulls.find((x) => x.number === Number(m[1]));
       return ok({ ...p, mergeable: m[1] in w.mergeable ? w.mergeable[m[1]] : true });
@@ -435,4 +436,15 @@ test("closed PRs are left alone when pr_tags is off", async () => {
   Object.assign(merged, { state: "closed", merged_at: "2026-12-14T09:50:00Z", closed_at: "2026-12-14T09:50:00Z" });
   await poll(w, mkConfig({ tags: false }));
   assert.deepEqual(merged.labels.map((l) => l.name), ["cv:ready-to-merge"]);
+});
+
+test("a tested PR that the merge gate leaves to a person (high risk, dependencies) is tagged needs-owner", async () => {
+  const w = world();
+  addPr(w);
+  addReview(w, 5, SHA1);
+  addRecord(w, 5, SHA1, "pass");
+  w.files[5] = [{ filename: "package-lock.json", status: "modified", additions: 4, deletions: 4 }];
+  await poll(w, mkConfig());
+  assert.deepEqual(tagsOf(w), ["cv:needs-owner"]);
+  assert.match(events().at(-1).reason, /a person merges this/);
 });
