@@ -838,6 +838,61 @@ export async function autofixBackfill(deps = {}, { repo: only = null, dry = fals
   return out;
 }
 
+/**
+ * PR state tags for one closed agent PR (docs/LIFECYCLE.md): a merged PR carries cv:merged until it is recorded as
+ * deployed; a PR closed without merging carries no cv: tag. Covers merges by the harness and by a person alike.
+ */
+async function tagClosedPr(ctx, repo, rc, rs, result, pr) {
+  if (!rc.pr_tags?.enabled) return;
+  const { github, ghDeps, ledger } = ctx;
+  const n = pr.number;
+  const plan = closedTagPlan({ merged: Boolean(pr.merged_at), labels: pr.labels });
+  const budget = ctx.tagBudget || { left: Infinity };
+  if (!(plan.add.length || plan.remove.length) || budget.left <= 0) return;
+  budget.left -= 1;
+  try {
+    const t = tagState(rs);
+    for (const l of plan.add) {
+      if (!Array.isArray(t.labels)) t.labels = [];
+      if (!t.labels.includes("merged")) {
+        await github.ensureLabel(repo, { name: l, ...TAG_STYLE.merged }, ghDeps);
+        t.labels.push("merged");
+      }
+      await github.addLabel(repo, n, l, ghDeps);
+    }
+    for (const l of plan.remove) await github.removeLabel(repo, n, l, ghDeps);
+    await ledger.appendEvent({ type: "pr_tag_set", repo, pr_number: n, head_sha: pr.head?.sha || null, from: plan.remove, to: pr.merged_at ? "merged" : "closed", reason: pr.merged_at ? "the pull request was merged" : "the pull request was closed without merging" });
+  } catch (err) {
+    result.skipped.push({ reason: "pr_tags_error", repo, number: n, error: String(err?.message || err).slice(0, 200) });
+  }
+}
+
+/**
+ * Tags only, for a poll that may not enqueue anything (daily run cap reached, quota paused). Test workers and the merge
+ * gate keep working then, and labels cost no model run. Watermarks are not moved, so the next full poll misses nothing.
+ */
+async function pollTagsOnly(ctx, state, result, startedAt) {
+  for (const repo of Object.keys(ctx.config.repos || {})) {
+    const rc = enabledRepoConfig(ctx.config, repo);
+    if (!rc?.pr_tags?.enabled) continue;
+    const rs = Object.assign(emptyRepoState(), state.repos[repo] || {});
+    state.repos[repo] = rs;
+    const prefixes = rc.reviewer?.branch_prefixes?.length ? rc.reviewer.branch_prefixes : ["claude/"];
+    const sinceMs = Date.parse(rs.since || "") || startedAt.getTime() - 7 * DAY_MS;
+    try {
+      await pollPrTags(ctx, repo, rc, rs, result, prefixes);
+      for (const pr of (await ctx.github.listPulls(repo, { state: "closed" }, ctx.ghDeps)) || []) {
+        if (!agentBranch(pr.head?.ref, prefixes) || pr.head?.repo?.full_name !== repo) continue;
+        if ((Date.parse(pr.merged_at || pr.closed_at || "") || 0) < sinceMs) continue;
+        await tagClosedPr(ctx, repo, rc, rs, result, pr);
+      }
+    } catch (err) {
+      result.skipped.push({ reason: "pr_tags_error", repo, error: String(err?.message || err).slice(0, 200) });
+    }
+    saveState(ctx.stateDir, state);
+  }
+}
+
 async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
   const { github, ghDeps, ledger } = ctx;
   const sinceMs = Date.parse(rs.since || "") || startedAt.getTime() - 7 * DAY_MS;
@@ -890,30 +945,7 @@ async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
     const ref = { repo, number: n };
     const endMs = Date.parse(pr.merged_at || pr.closed_at || "") || 0;
     if (endMs < sinceMs) continue;
-    // PR state tags (docs/LIFECYCLE.md): a merged PR carries cv:merged until it is recorded as deployed; a PR closed
-    // without merging carries no cv: tag. This covers merges by the harness and by a person alike.
-    if (rc.pr_tags?.enabled) {
-      const plan = closedTagPlan({ merged: Boolean(pr.merged_at), labels: pr.labels });
-      const budget = ctx.tagBudget || { left: Infinity };
-      if ((plan.add.length || plan.remove.length) && budget.left > 0) {
-        budget.left -= 1;
-        try {
-          const t = tagState(rs);
-          for (const l of plan.add) {
-            if (!Array.isArray(t.labels)) t.labels = [];
-            if (!t.labels.includes("merged")) {
-              await github.ensureLabel(repo, { name: l, ...TAG_STYLE.merged }, ghDeps);
-              t.labels.push("merged");
-            }
-            await github.addLabel(repo, n, l, ghDeps);
-          }
-          for (const l of plan.remove) await github.removeLabel(repo, n, l, ghDeps);
-          await ledger.appendEvent({ type: "pr_tag_set", repo, pr_number: n, head_sha: pr.head?.sha || null, from: plan.remove, to: pr.merged_at ? "merged" : "closed", reason: pr.merged_at ? "the pull request was merged" : "the pull request was closed without merging" });
-        } catch (err) {
-          result.skipped.push({ reason: "pr_tags_error", repo, number: n, error: String(err?.message || err).slice(0, 200) });
-        }
-      }
-    }
+    await tagClosedPr(ctx, repo, rc, rs, result, pr);
     if (pr.merged_at) {
       if (!rs.merged.includes(n)) {
         await ledger.appendEvent({ type: "pr_merged", repo, pr_number: n, pr_url: pr.html_url, branch: pr.head.ref });
@@ -1005,15 +1037,17 @@ export async function pollOnce(deps = {}) {
   const startedAt = ctx.now();
 
   // Nothing can be enqueued while the daily cap is reached or the quota is paused, so do not spend GitHub
-  // API calls listing every repo just to defer each item again. Watermarks stay as they are, so the items
+  // API calls listing every repo just to defer each item again (PR state tags are still kept). Watermarks stay as they are, so the items
   // are picked up on the first poll with room (2026-12-07: about 540 calls per cycle, 4 cycles an hour).
   const paused = await ctx.quotaPaused();
   if (paused && paused.paused) {
     result.skipped.push({ reason: "quota_pause", until: paused.until ?? null, scope: "all" });
+    await pollTagsOnly(ctx, state, result, startedAt);
     return result;
   }
   if (await capReached(ctx)) {
     result.skipped.push({ reason: "daily_cap", scope: "all" });
+    await pollTagsOnly(ctx, state, result, startedAt);
     return result;
   }
 
