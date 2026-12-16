@@ -270,7 +270,8 @@ reverted in 7 days trips the breaker.
 A `release.post_merge_check` is optional for this rung; if configured it runs on the merge commit exactly as for the other
 rungs. `release.revert_on_failure` must be true: a failed post-merge check opens a draft revert PR (never merged by the
 harness). The breaker threshold is ONE for verified merges (they also count toward the usual two). The harness never runs
-`deploy_command` after a verified medium-risk merge (it records `deploy_not_for_medium_risk`); a human ships it. Oversight
+`deploy_command` after a verified medium-risk merge (it records `deploy_not_for_medium_risk`); a human ships it, and
+`agentctl deploy-notes` lists which merged PRs that person must try by hand ([LIFECYCLE.md](LIFECYCLE.md#after-merge-deploy-checks)). Oversight
 is unchanged: with the default `approve_key_actions` the merge still waits for `/approve`.
 
 ### How a verifier attaches a record

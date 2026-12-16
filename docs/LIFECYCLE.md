@@ -4,7 +4,7 @@ Every open agent PR carries exactly one `cv:<state>` label. The label says which
 worker can list PRs by state with a plain label filter.
 
 This page describes what exists today: the tags, the tag keeper, the capability label, the handoff of a failed test
-to the fix worker, and the tags of merged PRs.
+to the fix worker, the tags of merged PRs, and the checks to do after a deploy.
 
 ## The tags
 
@@ -135,3 +135,82 @@ agentctl deployed <owner/repo> --through 41    PRs merged up to and including #4
 ```
 
 The command only moves labels from `cv:merged` to `cv:deployed` and writes `pr_tag_set` ledger events. It deploys nothing.
+It then prints which of those PRs still need a hands-on check (next section).
+
+## After merge: deploy checks
+
+Deploys of merged PRs stay manual (owner decision 2026-12-15), and one deploy carries many merged PRs. Whoever deploys,
+a person or a Claude session, has to know which of them nobody has exercised yet. The tag keeper marks those.
+
+### When a check is needed
+
+When the tag keeper sees a merged PR carrying `cv:merged` (`lib/deploy-check.mjs`, `deployCheckDecision`), it decides
+once whether the PR needs a hands-on check after deploy. It does, **unless all of these hold**:
+
+- the merge evidence is a passing verification record of `kind=tests`, by an allowed login, for the merged head commit;
+- the owner never approved it with `agentctl decide ... approve` (an approval waives findings or the risk class);
+- it touches no restricted area (store listing, pricing, billing, permissions, auth, privacy, dependencies), is not high
+  risk and does not change the factory itself (`classifyChange`, the same class the merge gate uses);
+- the harness review of the merged head has no Blocker or Major finding (one left at merge was forgiven as a build or
+  environment doubt, or waived).
+
+A `kind=device` record alone is a launch smoke test (installed, alive 12 s, no crash, screen not blank): the feature
+itself was not exercised, so it needs a check. A PR merged by a person without any record needs one too.
+
+### What the keeper writes
+
+When a check is needed: the label `cv:check-after-deploy` and one comment whose first line is
+`<!-- claudevin:deploy-check -->`, with:
+
+- **What to try**: the agent's own steps, taken from the PR body (sentences starting "To verify," or "To test," inside
+  "## Agent summary"); without them, the PR title.
+- **Why a check is needed**: smoke test only, the findings that were forgiven or waived (their text), the owner's
+  approval, the restricted areas or high risk named.
+- **Test evidence**: what record there was, of which kind, at which commit.
+
+It never posts a second comment: an existing deploy-check comment by an allowed login is reused, and the decision is
+kept in `router.json` (`pr_tags.deploy_checks`). A PR that already carries `cv:check-after-deploy`, `cv:checked` or
+`cv:check-failed` is not looked at again. Writes count against the per-poll tag write cap (40), so a backlog spreads
+over a few polls. PRs merged before this existed are covered too: every closed PR that still carries `cv:merged` gets
+its decision on the keeper's next looks, whatever its age. Ledger: `deploy_check_set` with `needed` and the reasons.
+
+### The deployer's commands
+
+```
+agentctl deploy-notes <owner/repo> [--json]
+```
+
+Every merged PR riding the next deploy (`cv:merged`, not `cv:deployed`), oldest first, as markdown ready to paste into
+deploy notes: "Check after deploying" (with what to try and why), "Covered by tests", and, when there are any, PRs
+already checked by hand or whose check failed. A PR the keeper has not looked at yet is assessed on the spot and marked
+"(not tagged yet)". It only reads.
+
+```
+agentctl deployed <owner/repo> [--through <pr>]
+```
+
+After moving the PRs to `cv:deployed` it prints the same list for exactly the PRs it just marked, so the deployer sees
+at that moment what to try.
+
+```
+agentctl checked <owner/repo> <pr> pass|fail [--note "<text>"] [--dry]
+```
+
+Records the result of a hands-on check. Run it where `gh` is signed in as a login in the repo's `allowed_actors` (e.g.
+the Mac mini); repos not in the config are refused. Prints one JSON line.
+
+- `pass`: removes `cv:check-after-deploy` (and `cv:check-failed`), adds `cv:checked`, comments
+  `<!-- claudevin:deploy-checked result=pass -->`.
+- `fail`: adds `cv:check-failed` (removes `cv:check-after-deploy` and `cv:checked`), comments with the note, and opens
+  one issue "Regression after deploy: <PR title>" linking the PR, with the steps that were tried and the note. The issue
+  carries the repo's intake label (`label` in the config, e.g. `claude-agent`) and `bug`, and is opened by the signed-in
+  allowed login, so the router's normal issue intake turns it into a fix task.
+
+Running it again with the same result and note writes nothing; the regression issue is opened once per PR (found again
+by `<!-- claudevin:regression pr=<n> -->` in its body). `--dry` reads and prints what it would do.
+
+| Label | Meaning |
+| --- | --- |
+| `cv:check-after-deploy` | merged without a test that exercised it: try it by hand once deployed |
+| `cv:checked` | a person checked it after deploy and it works |
+| `cv:check-failed` | a person checked it after deploy and it does not work; a regression issue is open |

@@ -15,6 +15,7 @@ import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, build
 import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport, classifyRisk, classifyChange, pickHarnessReview, unforgivenFindings } from "../factory/policy.mjs";
 import { pickOwnerDecision, capWithGrant } from "../lib/owner-decision.mjs";
 import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS, capTagsOn, capTagFor, CAP_STYLE, TEST_STATES, closedTagPlan } from "../lib/pr-state.mjs";
+import { assessMergedPr, renderDeployCheckComment, CHECK_TAGS } from "../lib/deploy-check.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
 const AWAITING_LABEL = "awaiting-approval";
@@ -887,12 +888,13 @@ export async function autofixBackfill(deps = {}, { repo: only = null, dry = fals
  * deployed; a PR closed without merging carries no cv: tag. Covers merges by the harness and by a person alike.
  */
 async function tagClosedPr(ctx, repo, rc, rs, result, pr) {
-  if (!rc.pr_tags?.enabled) return;
+  if (!rc.pr_tags?.enabled) return "off";
   const { github, ghDeps, ledger } = ctx;
   const n = pr.number;
   const plan = closedTagPlan({ merged: Boolean(pr.merged_at), labels: pr.labels });
   const budget = ctx.tagBudget || { left: Infinity };
-  if (!(plan.add.length || plan.remove.length) || budget.left <= 0) return;
+  if (!(plan.add.length || plan.remove.length)) return "unchanged";
+  if (budget.left <= 0) return "deferred";
   budget.left -= 1;
   try {
     const t = tagState(rs);
@@ -906,8 +908,63 @@ async function tagClosedPr(ctx, repo, rc, rs, result, pr) {
     }
     for (const l of plan.remove) await github.removeLabel(repo, n, l, ghDeps);
     await ledger.appendEvent({ type: "pr_tag_set", repo, pr_number: n, head_sha: pr.head?.sha || null, from: plan.remove, to: pr.merged_at ? "merged" : "closed", reason: pr.merged_at ? "the pull request was merged" : "the pull request was closed without merging" });
+    return plan.add.includes(tagFor("merged")) ? "tagged" : "changed";
   } catch (err) {
     result.skipped.push({ reason: "pr_tags_error", repo, number: n, error: String(err?.message || err).slice(0, 200) });
+    return "error";
+  }
+}
+
+const labelOn = (pr, name) => (pr.labels || []).some((l) => String(typeof l === "string" ? l : l?.name || "").toLowerCase() === name);
+
+/**
+ * After merge: does this merged PR need a hands-on check after deploy (lib/deploy-check.mjs, docs/LIFECYCLE.md "After
+ * merge: deploy checks")? Decided once per PR while it carries cv:merged, also for PRs merged before this existed (a
+ * backfill on the keeper's next looks). When needed: label cv:check-after-deploy and one comment that starts with the
+ * deploy-check marker; never a second comment. Writes count against the per-poll tag write cap.
+ * @param {string} closedStatus what tagClosedPr did with this PR on this poll
+ */
+async function deployCheckClosedPr(ctx, repo, rc, rs, result, pr, closedStatus) {
+  if (!rc.pr_tags?.enabled || !pr.merged_at) return;
+  const merged = labelOn(pr, tagFor("merged")) || closedStatus === "tagged";
+  if (!merged || labelOn(pr, tagFor("deployed"))) return;
+  const t = tagState(rs);
+  if (!t.deploy_checks || typeof t.deploy_checks !== "object") t.deploy_checks = {};
+  const key = String(pr.number);
+  if (t.deploy_checks[key]) return;
+  const decided = (needed, how) => {
+    t.deploy_checks[key] = { needed, how, at: ctx.now().getTime() };
+    const keys = Object.keys(t.deploy_checks);
+    for (const k of keys.slice(0, Math.max(0, keys.length - MAX_TRACKED))) delete t.deploy_checks[k];
+  };
+  // Already settled on the PR itself (state lost, or a person recorded a check): nothing to read.
+  if ([CHECK_TAGS.needed, CHECK_TAGS.passed, CHECK_TAGS.failed].some((s) => labelOn(pr, tagFor(s)))) return decided(true, "labelled");
+  const budget = ctx.tagBudget || { left: Infinity };
+  if (budget.left <= 0) {
+    result.skipped.push({ reason: "pr_tags_deferred", repo, number: pr.number, why: "write_cap" });
+    return;
+  }
+  const { github, ghDeps, ledger } = ctx;
+  try {
+    const a = await assessMergedPr({ repo, pr, rc }, { github, ghDeps });
+    if (!a.needed) {
+      decided(false, "covered");
+      ledger.appendEvent({ type: "deploy_check_set", repo, pr_number: pr.number, head_sha: pr.head?.sha || null, needed: false, evidence: a.evidence });
+      return;
+    }
+    budget.left -= 1;
+    if (!Array.isArray(t.labels)) t.labels = [];
+    if (!t.labels.includes(CHECK_TAGS.needed)) {
+      await github.ensureLabel(repo, { name: tagFor(CHECK_TAGS.needed), ...TAG_STYLE[CHECK_TAGS.needed] }, ghDeps);
+      t.labels.push(CHECK_TAGS.needed);
+    }
+    // The comment first, then the label: the label is the record that the comment exists.
+    if (!a.existing) await github.commentIssue(repo, pr.number, renderDeployCheckComment({ repo, number: pr.number, steps: a.steps, reasons: a.reasons, evidence: a.evidence }), ghDeps);
+    await github.addLabel(repo, pr.number, tagFor(CHECK_TAGS.needed), ghDeps);
+    decided(true, a.existing ? "comment_existed" : "commented");
+    ledger.appendEvent({ type: "deploy_check_set", repo, pr_number: pr.number, head_sha: pr.head?.sha || null, needed: true, reasons: a.reasons, steps_from: a.stepsFromBody ? "body" : "title", commented: !a.existing });
+  } catch (err) {
+    result.skipped.push({ reason: "pr_tags_error", repo, number: pr.number, error: String(err?.message || err).slice(0, 200) });
   }
 }
 
@@ -927,8 +984,9 @@ async function pollTagsOnly(ctx, state, result, startedAt) {
       await pollPrTags(ctx, repo, rc, rs, result, prefixes);
       for (const pr of (await ctx.github.listPulls(repo, { state: "closed" }, ctx.ghDeps)) || []) {
         if (!agentBranch(pr.head?.ref, prefixes) || pr.head?.repo?.full_name !== repo) continue;
-        if ((Date.parse(pr.merged_at || pr.closed_at || "") || 0) < sinceMs) continue;
-        await tagClosedPr(ctx, repo, rc, rs, result, pr);
+        // Older merged PRs still carrying cv:merged get their deploy-check decision too (backfill).
+        const status = (Date.parse(pr.merged_at || pr.closed_at || "") || 0) < sinceMs ? "old" : await tagClosedPr(ctx, repo, rc, rs, result, pr);
+        await deployCheckClosedPr(ctx, repo, rc, rs, result, pr, status);
       }
     } catch (err) {
       result.skipped.push({ reason: "pr_tags_error", repo, error: String(err?.message || err).slice(0, 200) });
@@ -988,8 +1046,12 @@ async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
     const n = pr.number;
     const ref = { repo, number: n };
     const endMs = Date.parse(pr.merged_at || pr.closed_at || "") || 0;
-    if (endMs < sinceMs) continue;
-    await tagClosedPr(ctx, repo, rc, rs, result, pr);
+    if (endMs < sinceMs) {
+      // Older merged PRs still carrying cv:merged get their deploy-check decision too (backfill).
+      await deployCheckClosedPr(ctx, repo, rc, rs, result, pr, "old");
+      continue;
+    }
+    await deployCheckClosedPr(ctx, repo, rc, rs, result, pr, await tagClosedPr(ctx, repo, rc, rs, result, pr));
     if (pr.merged_at) {
       if (!rs.merged.includes(n)) {
         await ledger.appendEvent({ type: "pr_merged", repo, pr_number: n, pr_url: pr.html_url, branch: pr.head.ref });

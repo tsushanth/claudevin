@@ -359,3 +359,110 @@ test("decide --dry reads the PR and prints what it would do as one JSON line, wr
     else process.env.CLAUDEVIN_CONFIG = prev;
   }
 });
+
+// ---- deploy checks (lib/deploy-check.mjs)
+
+function withTaggedConfig(fn) {
+  return async () => {
+    const file = path.join(dir, "repos-tagged.json");
+    fs.writeFileSync(file, JSON.stringify({ owner_login: "your-login", repos: { [REPO]: { enabled: true, allowed_actors: ["your-login"], label: "claude-agent", pr_tags: { enabled: true } } } }));
+    const prev = process.env.CLAUDEVIN_CONFIG;
+    const prevState = process.env.CLAUDEVIN_STATE;
+    process.env.CLAUDEVIN_CONFIG = file;
+    process.env.CLAUDEVIN_STATE = stateDir;
+    try {
+      await fn();
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDEVIN_CONFIG;
+      else process.env.CLAUDEVIN_CONFIG = prev;
+      if (prevState === undefined) delete process.env.CLAUDEVIN_STATE;
+      else process.env.CLAUDEVIN_STATE = prevState;
+    }
+  };
+}
+
+function deployWorld() {
+  const sha = "c".repeat(40);
+  const pr = (number, labels, merged_at, body = "") => ({ number, state: "closed", merged_at, title: `Idea: thing ${number}`, body, labels: labels.map((name) => ({ name })), head: { sha, ref: `claude/x${number}`, repo: { full_name: REPO } }, user: { login: "your-login" } });
+  const pulls = [
+    pr(2, ["cv:merged"], "2026-12-12T10:00:00Z", "## Agent summary\nTo verify, open it and tap Share.\n"),
+    pr(1, ["cv:merged"], "2026-12-11T10:00:00Z"),
+  ];
+  const comments = { 1: [{ id: 5, user: { login: "your-login" }, body: `<!-- claudevin:verified sha=${sha} kind=tests result=pass -->\nok` }], 2: [] };
+  const writes = [];
+  const github = {
+    ghJson: async () => ({ login: "your-login" }),
+    listPulls: async (repo, { state }) => pulls.filter((p) => p.state === state),
+    getPull: async (repo, n) => ({ ...pulls.find((p) => p.number === n), merged: true, changed_files: 1 }),
+    getPullFiles: async () => [{ filename: "src/a.js", status: "modified", additions: 2, deletions: 1 }],
+    listReviews: async () => [],
+    listIssueComments: async (repo, n) => comments[n] || [],
+    listIssues: async () => [],
+    ensureLabel: async (...a) => writes.push(["ensure", ...a]),
+    addLabel: async (...a) => writes.push(["add", ...a]),
+    removeLabel: async (...a) => writes.push(["remove", ...a]),
+    commentIssue: async (...a) => writes.push(["comment", ...a]),
+    createIssue: async (...a) => writes.push(["issue", ...a]),
+  };
+  return { github, writes, pulls };
+}
+
+test("deploy-notes and checked: usage errors exit 2; repos not in the config are refused", () => {
+  for (const args of [["deploy-notes"], ["deploy-notes", "nope"], ["deploy-notes", REPO, "--bogus"], ["checked"], ["checked", REPO, "7"], ["checked", REPO, "x", "pass"], ["checked", REPO, "7", "maybe"]]) {
+    assert.equal(run(args).code, 2, args.join(" "));
+  }
+  const r = run(["checked", "someone/else", "7", "pass", "--dry"]);
+  assert.equal(r.code, 1);
+  assert.deepEqual(JSON.parse(r.out.trim()), { ok: false, dry: true, repo: "someone/else", pr: 7, result: "pass", error: "someone/else is not in the config" });
+  const n = run(["deploy-notes", REPO]);
+  assert.equal(n.code, 1);
+  assert.match(n.err, /pr_tags\.enabled is off/);
+  assert.match(USAGE, /deploy-notes <owner\/repo> \[--json\]/);
+  assert.match(USAGE, /checked <owner\/repo> <pr> pass\|fail/);
+});
+
+test(
+  "deploy-notes prints markdown (or --json) split into checks and covered by tests, writing nothing",
+  withTaggedConfig(async () => {
+    const w = deployWorld();
+    const c = capture({ github: w.github });
+    assert.equal(await main(["deploy-notes", REPO], c.io), 0, c.err.join("\n"));
+    const md = c.out.join("\n");
+    assert.match(md, /### Check after deploying \(1\)\n\n- \[ \] #2 Idea: thing 2, merged 2026-12-12 \(not tagged yet\)\n {2}- Try: To verify, open it and tap Share\./);
+    assert.match(md, /### Covered by tests \(1\)\n\n- \[ \] #1 /);
+    const j = capture({ github: w.github });
+    assert.equal(await main(["deploy-notes", REPO, "--json"], j.io), 0);
+    const parsed = JSON.parse(j.out[0]);
+    assert.deepEqual(parsed.prs.map((p) => [p.number, p.group]), [[1, "covered"], [2, "check"]], "oldest first");
+    assert.deepEqual(w.writes, []);
+  }),
+);
+
+test(
+  "deployed prints the outstanding checks of the PRs it just marked",
+  withTaggedConfig(async () => {
+    const w = deployWorld();
+    const c = capture({ github: w.github });
+    assert.equal(await main(["deployed", REPO], c.io), 0, c.err.join("\n"));
+    const text = c.out.join("\n");
+    assert.match(text, /recorded as deployed: #1, #2/);
+    assert.match(text, /## Just deployed: your-org\/your-repo/);
+    assert.match(text, /### Check after deploying \(1\)[\s\S]*#2 [\s\S]*Try: To verify, open it and tap Share\./);
+    assert.deepEqual(w.writes.filter((x) => x[0] !== "ensure").map((x) => [x[0], x[2], x[3]]), [["add", 1, "cv:deployed"], ["remove", 1, "cv:merged"], ["add", 2, "cv:deployed"], ["remove", 2, "cv:merged"]]);
+  }),
+);
+
+test(
+  "checked --dry prints one JSON line and writes nothing",
+  withTaggedConfig(async () => {
+    const w = deployWorld();
+    const c = capture({ github: w.github });
+    assert.equal(await main(["checked", REPO, "2", "fail", "--note", "share sheet empty", "--dry"], c.io), 0, c.err.join("\n"));
+    const res = JSON.parse(c.out[0]);
+    assert.equal(res.ok, true);
+    assert.equal(res.issue_created, true);
+    assert.equal(res.would_open.title, "Regression after deploy: Idea: thing 2");
+    assert.deepEqual(res.labels_added, ["cv:check-failed"]);
+    assert.deepEqual(w.writes, []);
+  }),
+);
