@@ -235,9 +235,13 @@ size; CI; mergeability; the owner-category floor; the breaker; `revert_on_failur
    `QueueManager.contains(id)` exists with this exact signature ... Run `./gradlew :app:compileDebugKotlin`"). It is
    decided by `isBuildSettledFinding` in `factory/policy.mjs` and is stricter than class 1 in what it demands, and larger
    in length (cap 1000 characters, because these findings are wordy):
-   - EVERY sentence must be a "nobody compiled / could not confirm" statement, an assumption that an API, method,
-     property, signature, type, import or nullability exists, or an instruction to run the build or check the API; at
-     least one must be the first or second kind. A sentence about anything else ("the cache is never invalidated")
+   - EVERY sentence must be a "nobody compiled / could not confirm / could not run Gradle" statement, an assumption
+     that an API, method, property, signature, type, import or nullability exists, a compile doubt in plain words (a
+     missing import, "won't compile", "neither will compile", "only compiles if"), an instruction to run the build or
+     check the API or imports, or "the same applies to <files>"; at least one must be of the first three kinds (widened
+     2026-12-15 at the owner's request).
+   - A finding about a test source file (`src/test/`, `src/androidTest/`) never counts: `assembleDebug` does not compile
+     tests. A sentence about anything else ("the cache is never invalidated")
      keeps the finding blocking.
    - No word that claims concrete behaviour or touches a sensitive area may appear anywhere in it: crash, leak, race,
      deadlock, wrong or incorrect result, security, permission, data loss, injection, token, secret, password,

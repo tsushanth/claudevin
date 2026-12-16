@@ -484,13 +484,26 @@ const BS_NO_BUILD = [
   /\b(?:never|not|n't|hasn't|haven't|has\s+not|have\s+not)\s+(?:yet\s+)?(?:been\s+)?(?:compiled|built|type-?checked|verified)\b/i,
   /\bun-?compiled\b/i,
   /\b(?:could\s+not|couldn't|cannot|can't|unable\s+to)\s+(?:compile|build|confirm|verify|type-?check)\b/i,
+  /\b(?:could\s+not|couldn't|cannot|can't|unable\s+to|did\s+not|didn't)\s+run\s+(?:gradle|gradlew|the\s+build|a\s+build|the\s+compiler)\b/i,
 ];
+// A sentence whose only claim is that the code may not compile: a missing import, or a compile failure stated as a
+// condition ("neither will compile", "only compiles if", "won't compile if"). Exactly what a successful build answers.
+const BS_COMPILE_DOUBT = [
+  /\b(?:will\s+not|won't|would\s+not|wouldn't|does\s+not|doesn't|do\s+not|don't|may\s+not|might\s+not|neither\s+will|nor\s+will|fails?\s+to|failing\s+to)\s+(?:compile|build|resolve)\b/i,
+  /\bonly\s+(?:compiles?|builds?|resolves?)\s+if\b/i,
+  /\b(?:adds?|added|has|have|with)\s+no\s+`?import\b/i,
+  /\b(?:missing|no)\s+`?import(?:s|\s+statements?)?\b/i,
+];
+// A sentence that only points the finding at more files: "The same applies to HistoryScreen.kt."
+const BS_SAME_FOR = /^(?:the\s+)?same\s+(?:applies|goes|holds|is\s+true)\s+(?:to|for)\s+[`\w./,\s-]+\.?$|^same\s+for\s+[`\w./,\s-]+\.?$/i;
+// Test sources: a debug build of the app (assembleDebug) does not compile them, so it settles nothing about them.
+const BS_TEST_SOURCE = /(?:^|\/)src\/(?:test|androidTest|testDebug|testRelease)\//;
 // A sentence that assumes an API, signature or type exists: exactly what the compiler checks.
 const BS_API_NOUN = /\b(?:exists?|signatures?|types?|non-?null|nullable|import(?:s|ed)?|overloads?|parameters?|arguments?|methods?|functions?|class(?:es)?|propert(?:y|ies)|fields?|constructors?|symbols?|members?|API|visib\w*|resolves?)\b/i;
 const BS_ASSUME = [/\bassum(?:es|ed|ing|ption|ptions)\b/i, /\b(?:may|might|could|does|do)(?:\s+not|n't)\s+exist\b/i];
 // A sentence that only tells the reader to build or to check the API.
 const BS_INSTRUCT = [
-  /\b(?:run|execute|check|verify|confirm)\b[^\n]{0,100}\b(?:gradlew|compile\w*|build|assemble\w*|API|signatures?|exists?|types?)\b/i,
+  /\b(?:run|execute|check|verify|confirm)\b[^\n]{0,100}\b(?:gradlew|compile\w*|build|assemble\w*|API|signatures?|exists?|types?|imports?)\b/i,
   /\b(?:do\s+not|don't|should\s+not|shouldn't|not)\s+merge\b[^\n]{0,60}\b(?:compiled|built|verified|compiles|builds)\b/i,
 ];
 // Anything that is a claim about what the code does when it runs, or touches a sensitive area. One hit keeps the
@@ -512,8 +525,10 @@ const BS_BEHAVIOUR = new RegExp(
  * True when a finding's only point is "this was never compiled / assumes this API, signature or type exists", which a
  * successful build of exactly this commit answers. Stricter than isUnverifiableFinding (router/autofix.mjs) and
  * meant only for use next to a verification record that states the build succeeded. EVERY sentence must be a
- * no-build statement, an API/signature/type assumption, or an instruction to build or check the API; at least one
- * must be the first or second kind; and no word that claims concrete behaviour (crash, leak, race, wrong result,
+ * no-build statement, an API/signature/type assumption, a compile doubt (a missing import, "won't compile",
+ * "only compiles if"), an instruction to build or check the API, or "the same applies to <files>"; at least one must
+ * be of the first three kinds; a finding about a test source file (src/test, src/androidTest) never counts, because
+ * assembleDebug does not compile tests; and no word that claims concrete behaviour (crash, leak, race, wrong result,
  * security, permission, data loss, injection, token, secret, delete, overwrite, runtime, ...) may appear.
  * @param {string} text one finding
  * @returns {boolean}
@@ -521,6 +536,8 @@ const BS_BEHAVIOUR = new RegExp(
 export function isBuildSettledFinding(text) {
   let t = String(text || "").replace(/\s+/g, " ").trim();
   if (!t || t.length > MAX_BUILD_SETTLED_FINDING_CHARS) return false;
+  const lead = /^`([^`]+)`:\s*/.exec(t);
+  if (lead && BS_TEST_SOURCE.test(lead[1])) return false;
   t = t.replace(/^`[^`]+`:\s*/, ""); // the leading "`path/File.kt`:" the reviewer adds
   t = t.replace(/\b(?:e\.g|i\.e|etc)\./gi, "x");
   if (BS_BEHAVIOUR.test(t.replace(/\bfail(?:s|ed|ing)?\s+to\s+(?:compile|build|resolve)\b/gi, "x"))) return false;
@@ -531,8 +548,10 @@ export function isBuildSettledFinding(text) {
     const noBuild = BS_NO_BUILD.some((re) => re.test(sentence));
     const assume = BS_ASSUME.some((re) => re.test(sentence)) && BS_API_NOUN.test(sentence);
     const instruct = BS_INSTRUCT.some((re) => re.test(sentence));
-    if (!noBuild && !assume && !instruct) return false;
-    if (noBuild || assume) core = true;
+    const doubt = BS_COMPILE_DOUBT.some((re) => re.test(sentence));
+    const sameFor = BS_SAME_FOR.test(sentence.trim());
+    if (!noBuild && !assume && !instruct && !doubt && !sameFor) return false;
+    if (noBuild || assume || doubt) core = true;
   }
   return core;
 }

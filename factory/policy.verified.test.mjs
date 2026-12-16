@@ -526,3 +526,25 @@ test("the other rungs never read build_majors", () => {
   assert.ok(low.codes.includes("major_finding"));
   assert.equal("forgiven" in low, false);
 });
+
+// ---- compile doubts in plain wording (owner, 2026-12-15: let a passing phone build settle compile doubts)
+
+const AI_TRANSLATE_28 =
+  "`android/app/src/main/java/com/kreativekoala/sayitai/ui/screens/text/TextTranslateScreen.kt`: Both files now use `Icons.Outlined.Share`, but the diff adds no `import androidx.compose.material.icons.outlined.Share`. Unless these files already have a wildcard `icons.outlined.*` import, neither will compile. The agent could not run Gradle, so check the imports or run `./gradlew :app:assembleDebug` before merging. The same applies to HistoryScreen.kt.";
+const ELEVATE_30 =
+  "`app/src/test/java/com/kreativekoala/elevatecareers/JobShareTextTest.kt`: The test builds `Job(id = \"1\", title = ..., companyName = ..., applyUrl = ...)` without any other arguments. That only compiles if every other `Job` constructor parameter has a default value. `shareText()` also calls `applyUrl.trim()` and `companyName.trim()`, which won't compile if those fields are nullable. The author said nothing was compiled. Run `./gradlew compileDebugKotlin testDebugUnitTest` before merging, and add the missing arguments or null handling if it fails.";
+
+test("isBuildSettledFinding: a missing import, 'neither will compile', 'could not run Gradle' and 'the same applies to' are compile doubts a build settles", () => {
+  assert.equal(isBuildSettledFinding(AI_TRANSLATE_28), true);
+  assert.equal(isBuildSettledFinding("`app/src/main/A.kt`: `Foo.bar()` only compiles if `Foo` has a public `bar` method. Run ./gradlew assembleDebug."), true);
+  assert.equal(isBuildSettledFinding("`app/src/main/A.kt`: The diff uses `Color.Red` but has no import for it, so it won't compile. Same for B.kt."), true);
+});
+
+test("isBuildSettledFinding: still blocking for a test source file, a claim about behaviour, or any other kind of sentence", () => {
+  assert.equal(isBuildSettledFinding(ELEVATE_30), false, "a test file: assembleDebug does not compile tests");
+  assert.equal(isBuildSettledFinding(AI_TRANSLATE_28.replace("src/main", "src/androidTest")), false);
+  assert.equal(isBuildSettledFinding("`app/src/main/A.kt`: The diff adds no import for `Share`, so it won't compile. Even if it compiles, the share sheet crashes on an empty list."), false, "behaviour claim");
+  assert.equal(isBuildSettledFinding("`app/src/main/A.kt`: The diff adds no import for `Share`, so it won't compile. The button now shares the wrong item."), false, "behaviour claim");
+  assert.equal(isBuildSettledFinding("`app/src/main/A.kt`: The diff adds no import for `Share`, so it won't compile. The new screen is also missing its back button."), false, "a sentence that is not a compile doubt");
+  assert.equal(isBuildSettledFinding("`app/src/main/A.kt`: The same applies to B.kt."), false, "pointing at more files is not a doubt by itself");
+});
