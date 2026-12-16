@@ -26,7 +26,14 @@ commands:
   report [--out <file>]          write the HTML report
   pause <hours>                  stop starting new runs for N hours
   resume                         clear a pause
-  deployed <owner/repo> [--through <pr>]  record a deploy: that repo's merged PRs go from cv:merged to cv:deployed (deploys nothing)
+  deployed <owner/repo> [--through <pr>]  record a deploy: that repo's merged PRs go from cv:merged to cv:deployed (deploys nothing),
+                                 then print which of them still need a hands-on check
+  deploy-notes <owner/repo> [--json]
+                                 merged PRs riding the next deploy (cv:merged, not cv:deployed), oldest first, split into
+                                 "Check after deploying" (with what to try) and "Covered by tests". Markdown on stdout
+  checked <owner/repo> <pr> pass|fail [--note <text>] [--dry]
+                                 record a hands-on check after deploy: pass gives cv:checked; fail gives cv:check-failed
+                                 and opens a "Regression after deploy" bug issue the factory picks up. One JSON line
   decide <owner/repo> <pr> approve|retry|close [--note <text>] [--dry]
                                  apply the owner's decision on a PR: approve (accept its risk and findings; the
                                  merge gate still needs a passing verification, CI and the rest), retry (2 more fix
@@ -315,25 +322,86 @@ async function cmdCancel(args, io) {
   return 0;
 }
 
+const REPO_ARG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** A repo of the config with PR state tags on, or a CtlError. */
+async function taggedRepoConfig(repo, io) {
+  const { loadConfig } = await loadModule("lib/config.mjs", io);
+  const rc = loadConfig().repos?.[repo];
+  if (!rc || rc.enabled === false) throw new CtlError(`${repo} is not an enabled repo in the config`);
+  if (!rc.pr_tags?.enabled) throw new CtlError(`${repo} does not use PR state tags (pr_tags.enabled is off)`);
+  return rc;
+}
+
 async function cmdDeployed(args, io) {
   const { positional, flags } = parseArgs(args, { through: "string" });
-  if (positional.length !== 1 || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(positional[0])) throw new UsageError("deployed needs exactly one <owner/repo>");
+  if (positional.length !== 1 || !REPO_ARG_RE.test(positional[0])) throw new UsageError("deployed needs exactly one <owner/repo>");
   const repo = positional[0];
   let through = null;
   if (flags.through !== undefined) {
     through = Number(flags.through);
     if (!Number.isInteger(through) || through < 1) throw new UsageError("--through needs a pull request number");
   }
-  const { loadConfig } = await loadModule("lib/config.mjs", io);
-  const rc = loadConfig().repos?.[repo];
-  if (!rc || rc.enabled === false) throw new CtlError(`${repo} is not an enabled repo in the config`);
-  if (!rc.pr_tags?.enabled) throw new CtlError(`${repo} does not use PR state tags (pr_tags.enabled is off)`);
+  const rc = await taggedRepoConfig(repo, io);
   const { markDeployed } = await loadModule("lib/pr-deploy.mjs", io);
   const ledger = await loadModule("lib/ledger.mjs", io);
-  const { marked, left } = await markDeployed({ repo, through }, { appendEvent: ledger.appendEvent });
+  const ghDeps = io.github ? { github: io.github } : {};
+  const { marked, left, prs = [] } = await markDeployed({ repo, through }, { ...ghDeps, appendEvent: ledger.appendEvent });
   io.out(marked.length ? `recorded as deployed: ${marked.map((n) => `#${n}`).join(", ")}` : "nothing to record: no merged pull request carries cv:merged");
   if (left.length) io.out(`left as cv:merged (merged after #${through}): ${left.map((n) => `#${n}`).join(", ")}`);
+  if (prs.length) {
+    // The deployer sees, at the moment of the deploy, what in it nobody has exercised yet.
+    const dc = await loadModule("lib/deploy-check.mjs", io);
+    try {
+      const rows = await dc.deployNoteRows({ repo, prs, rc }, ghDeps);
+      io.out("");
+      io.out(dc.renderDeployNotes({ repo, rows, heading: `Just deployed: ${repo}` }));
+    } catch (err) {
+      io.err(`deployed: recorded, but the check list could not be read: ${String(err?.message || err).slice(0, 200)} (run agentctl deploy-notes later; the labels are on the PRs)`);
+    }
+  }
   return 0;
+}
+
+async function cmdDeployNotes(args, io) {
+  const { positional, flags } = parseArgs(args, { json: "bool" });
+  if (positional.length !== 1 || !REPO_ARG_RE.test(positional[0])) throw new UsageError("deploy-notes needs exactly one <owner/repo>");
+  const repo = positional[0];
+  const rc = await taggedRepoConfig(repo, io);
+  const dc = await loadModule("lib/deploy-check.mjs", io);
+  const notes = await dc.deployNotes({ repo, rc }, io.github ? { github: io.github } : {});
+  io.out(flags.json ? JSON.stringify({ repo, prs: notes.rows }) : notes.markdown);
+  return 0;
+}
+
+async function cmdChecked(args, io) {
+  const { positional, flags } = parseArgs(args, { note: "string", dry: "bool" });
+  if (positional.length !== 3) throw new UsageError("checked needs <owner/repo> <pr> pass|fail");
+  const [repo, prText, result] = positional;
+  if (!REPO_ARG_RE.test(repo)) throw new UsageError("checked needs <owner/repo>");
+  const number = Number(prText);
+  if (!Number.isInteger(number) || number < 1) throw new UsageError("checked needs a pull request number");
+  if (!["pass", "fail"].includes(result)) throw new UsageError("the result must be pass or fail");
+  const dry = Boolean(flags.dry);
+  const fail = (error) => {
+    io.out(JSON.stringify({ ok: false, dry, repo, pr: number, result, error: String(error).slice(0, 300) }));
+    return 1;
+  };
+  const { loadConfig } = await loadModule("lib/config.mjs", io);
+  const rc = loadConfig().repos?.[repo];
+  if (!rc) return fail(`${repo} is not in the config`);
+  const dc = await loadModule("lib/deploy-check.mjs", io);
+  const ledger = dry ? null : await loadModule("lib/ledger.mjs", io);
+  try {
+    const out = await dc.recordCheck(
+      { repo, number, result, note: flags.note || "", dry, rc, now: new Date() },
+      { ...(io.github ? { github: io.github } : {}), ...(ledger ? { appendEvent: ledger.appendEvent } : {}) },
+    );
+    io.out(JSON.stringify(out));
+    return 0;
+  } catch (err) {
+    return fail(err?.message || err);
+  }
 }
 
 async function cmdDecide(args, io) {
@@ -673,6 +741,10 @@ export async function main(argv, overrides = {}) {
         return await cmdDeployed(rest, io);
       case "decide":
         return await cmdDecide(rest, io);
+      case "deploy-notes":
+        return await cmdDeployNotes(rest, io);
+      case "checked":
+        return await cmdChecked(rest, io);
       case "config-check":
         return await cmdConfigCheck(rest, io);
       case "factory":

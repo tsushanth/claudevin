@@ -56,6 +56,10 @@ function world() {
         w.repoLabels.push(args[args.indexOf("-f") + 1].replace("name=", ""));
         return ok({});
       }
+      if ((m = rest.match(/^\/issues\/(\d+)\/comments$/))) {
+        (w.comments[m[1]] ||= []).push({ id: rid++, body: JSON.parse(opts.input || "{}").body, user: { login: "alice" }, created_at: "2026-12-14T09:59:00Z" });
+        return ok({ id: rid });
+      }
       if ((m = rest.match(/^\/issues\/(\d+)\/labels$/))) {
         const p = w.pulls.find((x) => x.number === Number(m[1]));
         for (const name of JSON.parse(opts.input || "{}").labels || []) if (!p.labels.some((l) => l.name === name)) p.labels.push({ name });
@@ -432,8 +436,9 @@ test("a merged PR gets cv:merged and loses its open-state and capability tags; a
   const cfg = mkConfig();
   await poll(w, cfg);
   const names = (pr) => pr.labels.map((l) => l.name).sort();
-  assert.deepEqual(names(merged), ["bug", "cv:merged"]);
-  assert.deepEqual(names(byHand), ["cv:merged"], "a PR merged by a person is tagged too");
+  // No test record: both also get the deploy check (see "After merge: deploy checks" below).
+  assert.deepEqual(names(merged), ["bug", "cv:check-after-deploy", "cv:merged"]);
+  assert.deepEqual(names(byHand), ["cv:check-after-deploy", "cv:merged"], "a PR merged by a person is tagged too");
   assert.deepEqual(names(dropped), []);
   assert.deepEqual(events().filter((e) => e.to === "merged").map((e) => e.pr_number).sort(), [7, 8]);
   const writes = w.writes.length;
@@ -480,7 +485,7 @@ test("tags are still kept while the quota is paused or the daily cap is reached;
     Object.assign(merged, { state: "closed", merged_at: "2026-12-14T09:50:00Z", closed_at: "2026-12-14T09:50:00Z" });
     const r = await run(w, mkConfig({ autofix: AUTOFIX_ON }));
     assert.deepEqual(tagsOf(w), ["cv:needs-fix"], name);
-    assert.deepEqual(merged.labels.map((l) => l.name), ["cv:merged"], name);
+    assert.deepEqual(merged.labels.map((l) => l.name), ["cv:merged", "cv:check-after-deploy"], name);
     assert.deepEqual(r.enqueued, [], name);
     assert.equal(queue.list().length, 0, name);
     // Once there is room again the fix task is created: nothing was lost.
@@ -590,4 +595,90 @@ test("an owner retry grants 2 more fix attempts: the keeper and the fix loop agr
   assert.deepEqual(tagsOf(w), ["cv:needs-owner"]);
   assert.equal(fixTasks().filter((t) => t.dedupe_key.includes(SHA4)).length, 0);
   assert.equal(ledger.readEvents({ type: "owner_retry_granted" }).length, 1, "the same decision is granted once");
+});
+
+// ---- after merge: deploy checks (lib/deploy-check.mjs)
+
+const SUMMARY_BODY = "<!-- claudevin:pr -->\n## Agent summary (written by the model, not verified)\n\nAdded a share button. To verify, translate something and tap Share.\n\n## Diff\n";
+function addMerged(w, { n, sha = SHA1, labels = [], at = "2026-12-14T09:50:00Z", body = SUMMARY_BODY } = {}) {
+  const pr = addPr(w, { n, ref: `claude/m${n}`, sha, labels });
+  Object.assign(pr, { state: "closed", merged_at: at, closed_at: at, body, title: `Idea: thing ${n}` });
+  return pr;
+}
+const deployChecks = (w, n) => (w.comments[n] || []).filter((c) => String(c.body).startsWith("<!-- claudevin:deploy-check -->"));
+
+test("a merged PR tested only by a launch smoke test gets cv:check-after-deploy and ONE comment with the agent's steps; a kind=tests pass gets neither", async () => {
+  const w = world();
+  const smoke = addMerged(w, { n: 7 });
+  addRecord(w, 7, SHA1, "pass", { kind: "device" });
+  const covered = addMerged(w, { n: 8 });
+  addRecord(w, 8, SHA1, "pass", { kind: "tests" });
+  addReview(w, 8, SHA1);
+  const cfg = mkConfig();
+  await poll(w, cfg);
+  assert.deepEqual(smoke.labels.map((l) => l.name), ["cv:merged", "cv:check-after-deploy"]);
+  assert.deepEqual(covered.labels.map((l) => l.name), ["cv:merged"]);
+  assert.equal(deployChecks(w, 8).length, 0);
+  const [c] = deployChecks(w, 7);
+  assert.match(c.body, /What to try:\n- To verify, translate something and tap Share\./);
+  assert.match(c.body, /Only a launch smoke test ran/);
+  assert.match(c.body, /Test evidence:\n- passing record kind=device/);
+  assert.ok(w.repoLabels.includes("cv:check-after-deploy"));
+  const ev = ledger.readEvents({ type: "deploy_check_set" });
+  assert.deepEqual(ev.map((e) => [e.pr_number, e.needed]).sort(), [[7, true], [8, false]]);
+  // Idempotent: later polls write nothing and post no second comment, even when the label is taken off by hand and the
+  // router state is lost.
+  const writes = w.writes.length;
+  await poll(w, cfg, new Date(T0.getTime() + 60_000));
+  assert.equal(w.writes.length, writes);
+  st.cleanup();
+  st = useTempState();
+  smoke.labels = smoke.labels.filter((l) => l.name !== "cv:check-after-deploy");
+  await poll(w, cfg);
+  assert.equal(deployChecks(w, 7).length, 1, "never a second comment");
+  assert.deepEqual(smoke.labels.map((l) => l.name), ["cv:merged", "cv:check-after-deploy"]);
+});
+
+test("backfill: an older merged PR still carrying cv:merged gets its deploy check; deployed, unmerged and untagged old PRs are left alone", async () => {
+  const w = world();
+  const old = addMerged(w, { n: 3, labels: ["cv:merged"], at: "2026-11-20T10:00:00Z", body: "no summary here" });
+  const deployed = addMerged(w, { n: 4, labels: ["cv:deployed"], at: "2026-11-21T10:00:00Z" });
+  const ancient = addMerged(w, { n: 5, at: "2026-10-01T10:00:00Z" });
+  const checked = addMerged(w, { n: 6, labels: ["cv:merged", "cv:checked"], at: "2026-11-22T10:00:00Z" });
+  await poll(w, mkConfig());
+  assert.deepEqual(old.labels.map((l) => l.name), ["cv:merged", "cv:check-after-deploy"]);
+  assert.match(deployChecks(w, 3)[0].body, /What to try:\n- Try the change the title describes: thing 3/, "no steps in the body: the title");
+  assert.deepEqual(deployed.labels.map((l) => l.name), ["cv:deployed"]);
+  assert.deepEqual(ancient.labels.map((l) => l.name), []);
+  assert.deepEqual(checked.labels.map((l) => l.name), ["cv:merged", "cv:checked"], "a check a person recorded is not undone");
+  assert.equal(deployChecks(w, 4).length + deployChecks(w, 5).length + deployChecks(w, 6).length, 0);
+});
+
+test("deploy checks count against the per-poll tag write cap and the rest follow on later polls", async () => {
+  const w = world();
+  for (const n of [11, 12, 13]) addMerged(w, { n, labels: ["cv:merged"], at: "2026-11-20T10:00:00Z" });
+  const run = () => pollOnce({ config: mkConfig(), gh: w.gh, now: () => T0, maxTagWritesPerPoll: 2 });
+  const r = await run();
+  const tagged = () => [11, 12, 13].filter((n) => deployChecks(w, n).length);
+  assert.equal(tagged().length, 2);
+  assert.ok(r.skipped.some((s) => s.reason === "pr_tags_deferred" && s.why === "write_cap"));
+  await run();
+  assert.equal(tagged().length, 3);
+});
+
+test("an existing deploy-check comment by an allowed login is not posted again; a stranger's copy does not count", async () => {
+  const w = world();
+  const pr = addMerged(w, { n: 7, labels: ["cv:merged"] });
+  w.comments[7] = [{ id: 1, body: "<!-- claudevin:deploy-check -->\nWhat to try:\n- x", user: { login: "mallory" } }];
+  await poll(w, mkConfig());
+  assert.equal(deployChecks(w, 7).length, 2, "the stranger's copy plus ours");
+  const w2 = world();
+  const pr2 = addMerged(w2, { n: 7, labels: ["cv:merged"] });
+  w2.comments[7] = [{ id: 1, body: "<!-- claudevin:deploy-check -->\nWhat to try:\n- x", user: { login: "alice" } }];
+  st.cleanup();
+  st = useTempState();
+  await poll(w2, mkConfig());
+  assert.equal(deployChecks(w2, 7).length, 1);
+  assert.deepEqual(pr2.labels.map((l) => l.name), ["cv:merged", "cv:check-after-deploy"]);
+  assert.ok(pr.labels.some((l) => l.name === "cv:check-after-deploy"));
 });
