@@ -514,6 +514,49 @@ test("merge_default: leftover conflict markers are rejected and nothing is pushe
   assert.equal(git(remote, "rev-parse", branch), before);
 });
 
+// A PR that grew past max_diff_lines (20 here) through follow-ups, each within the gate on its own.
+function growPrBranch(branch, lines) {
+  const seed = path.join(tmp, "seed");
+  git(seed, "fetch", "-q", "origin");
+  git(seed, "checkout", "-q", "-B", branch, `origin/${branch}`);
+  fs.writeFileSync(path.join(seed, "feature.js"), Array.from({ length: lines }, (_, i) => `export const f${i} = ${i};\n`).join(""));
+  git(seed, "add", "-A");
+  git(seed, "commit", "-q", "-m", "follow-up");
+  git(seed, "push", "-q", "origin", branch);
+  git(seed, "checkout", "-q", "main");
+}
+
+test("merge_default: a PR already larger than max_diff_lines can still be merged up to date (the gate judges only what the merge adds)", async () => {
+  const branch = await openPrBranch(); // app.js a = 2 (2 changed lines)
+  growPrBranch(branch, 30); // the PR now changes 32 lines, over the limit of 20
+  advanceMain({ "app.js": "export const a = 3;\n" });
+  const before = git(remote, "rev-parse", branch);
+  const d = deps({ runClaude: stubClaude((cwd) => fs.writeFileSync(path.join(cwd, "app.js"), "export const a = 5;\n")) });
+  const res = await runTask(mergeTask(branch), d);
+  assert.equal(res.outcome, "pr_opened", res.notes);
+  const ps = parents(branch);
+  assert.equal(ps.length, 2);
+  assert.equal(ps[0], before);
+  assert.equal(git(remote, "show", `${branch}:app.js`), "export const a = 5;");
+});
+
+test("merge_default: a resolution that adds more than max_diff_lines to the PR is still rejected", async () => {
+  const branch = await openPrBranch();
+  growPrBranch(branch, 30);
+  advanceMain({ "app.js": "export const a = 3;\n" });
+  const before = git(remote, "rev-parse", branch);
+  const d = deps({
+    runClaude: stubClaude((cwd) => {
+      fs.writeFileSync(path.join(cwd, "app.js"), "export const a = 5;\n");
+      fs.writeFileSync(path.join(cwd, "extra.js"), "export const x = 1;\n".repeat(25));
+    }),
+  });
+  const res = await runTask(mergeTask(branch), d);
+  assert.equal(res.outcome, "rejected");
+  assert.match(res.reject_reason, /^diff_too_large: \d+ changed lines against main after the merge, the PR had 32 before it; at most 20 more allowed$/);
+  assert.equal(git(remote, "rev-parse", branch), before, "nothing pushed");
+});
+
 test("merge_default: NEEDS-HUMAN from the model pushes nothing, writes a ledger event and one note on the PR", async () => {
   const branch = await openPrBranch();
   const before = git(remote, "rev-parse", branch);

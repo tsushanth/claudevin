@@ -355,7 +355,13 @@ export async function runTask(task, deps = {}) {
         return done({ outcome: "failed", branch, notes: `could not merge ${defaultBranch} into the branch: ${tail(m.stderr || m.stdout, 300)}` });
       }
       if (!pending) return done({ outcome: "no_change", branch, notes: `the branch already contains ${defaultBranch}; nothing to merge` });
-      merge = { targetSha, conflicted: unmerged, pending };
+      // The size gate below judges a merge on the PR's net change against the default branch, which includes everything
+      // the PR already holds (its first commit plus every follow-up, each of which passed the gate on its own). Measure
+      // that change before the merge, so the gate limits only what this run adds and a PR that grew past max_diff_lines
+      // through follow-ups can still be brought up to date.
+      const fork = (await git(["merge-base", baseSha, targetSha], wt)).stdout.trim();
+      const prLines = fork ? guardLib.countDiffLines(await must(["diff", "--no-renames", "--no-color", "--no-ext-diff", fork, baseSha], wt)).total : 0;
+      merge = { targetSha, conflicted: unmerged, pending, prLines };
     }
 
     // 3. Setup commands (run by the harness, not by the model).
@@ -445,8 +451,14 @@ export async function runTask(task, deps = {}) {
     if (merge && /^(<<<<<<< |>>>>>>> )/m.test(addedLines(diff))) return reject("conflict_markers_left");
     const secrets = d.guard.scanForSecrets(addedLines(diff));
     if (secrets.length) return reject(`secret_detected: ${[...new Set(secrets.map((s) => s.kind))].join(", ")}`);
-    const size = d.guard.checkSize(diff, maxDiff);
-    if (!size.ok) return reject(`diff_too_large: ${size.total} changed lines, limit ${maxDiff}`);
+    const size = d.guard.checkSize(diff, merge ? merge.prLines + maxDiff : maxDiff);
+    if (!size.ok) {
+      return reject(
+        merge
+          ? `diff_too_large: ${size.total} changed lines against ${defaultBranch} after the merge, the PR had ${merge.prLines} before it; at most ${maxDiff} more allowed`
+          : `diff_too_large: ${size.total} changed lines, limit ${maxDiff}`,
+      );
+    }
 
     // 7. Commit as a single squashed commit with the harness identity.
     const head = (await must(["rev-parse", "HEAD"], wt)).trim();

@@ -46,6 +46,9 @@ the PR, so the PR gets itself into a mergeable state. It is a loop, bounded by c
    merges `origin/<default branch>` into the PR branch itself (a real merge commit, never a rebase, never a force
    push), leaves any conflicts in the working tree, and the model resolves them keeping the intent of both sides,
    runs the repo's tests where they exist, and the worker pushes the merge commit (a fast-forward of the PR branch).
+   The size gate (`max_diff_lines`) limits what the merge adds to the PR, not the PR's whole net change: the PR's
+   changed lines before the merge are measured first and the limit is that number plus `max_diff_lines`. A PR that
+   grew past `max_diff_lines` through follow-ups can therefore still be merged up to date.
    Dedupe key `autoconflict:<repo>#<pr>:<base branch sha>`: one attempt per base sha.
 2. **Review findings** (`review_findings`). The LATEST claudevin review (marker `<!-- claudevin:review -->`, written
    by an allowed actor) is for the CURRENT head sha and lists Blocker or Major findings. The task title is
