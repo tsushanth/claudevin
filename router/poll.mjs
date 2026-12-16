@@ -414,7 +414,8 @@ async function fetchChecks(ctx, repo, sha) {
  *   test_failures   a verification record by an allowed actor says `fail` for the head sha (a test machine built or
  *                   launched it and it failed). Needs pr_tags on the repo: the tag keeper is what reads the records
  *                   (autofix:<repo>#<n>:<head sha>:test)
- * It never merges, marks ready, approves or labels anything. Caps: max_attempts_per_pr (ever, all actions together)
+ * It never merges, marks ready, approves or labels anything. Caps: max_attempts_per_pr (ever, all actions together;
+ * test_failures may use extra_attempts_for_test_failures more)
  * and max_per_day (UTC day, per repo). After a fix is pushed the existing review flow reviews the new head sha, and
  * the loop looks again; it ends when the PR is clean or a cap is hit (one note is then posted on the PR).
  *
@@ -479,12 +480,13 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes, opts = {})
       note(n, "skipped", reason, action);
     };
     const attempts = Number(a.attempts[n]) || 0;
-    if (attempts >= cfg.max_attempts_per_pr) {
-      done("review_autofix_skipped", "max_attempts_reached", { attempts, max: cfg.max_attempts_per_pr });
+    const maxAttempts = cfg.max_attempts_per_pr + (action === "test_failures" ? cfg.extra_attempts_for_test_failures ?? 0 : 0);
+    if (attempts >= maxAttempts) {
+      done("review_autofix_skipped", "max_attempts_reached", { attempts, max: maxAttempts });
       if (once(`exhausted:${n}`)) {
         log("review_autofix_needs_human", n, sha, { action, reason: "max_attempts_reached", attempts });
         try {
-          if (!dry) await github.commentIssue(repo, n, `${NOTE_MARKER}\nReview auto-fix stopped on this pull request: ${attempts} attempt(s) were made and the cap (${cfg.max_attempts_per_pr}) is reached, but it is still not clean (${action.replace("_", " ")}). A human needs to look at it.`, ghDeps);
+          if (!dry) await github.commentIssue(repo, n, `${NOTE_MARKER}\nReview auto-fix stopped on this pull request: ${attempts} attempt(s) were made and the cap (${maxAttempts}) is reached, but it is still not clean (${action.replace("_", " ")}). A human needs to look at it.`, ghDeps);
         } catch {
           // the ledger event is the record
         }
@@ -531,7 +533,7 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes, opts = {})
     if (!backfill) a.day.count += 1;
     const keys = Object.keys(a.attempts);
     for (const k of keys.slice(0, Math.max(0, keys.length - MAX_TRACKED))) delete a.attempts[k];
-    log("review_autofix_enqueued", n, sha, { action, reason: action, task_id: out.task.id, attempt: attempts + 1, max_attempts: cfg.max_attempts_per_pr, ...(backfill ? { backfill: true } : {}) });
+    log("review_autofix_enqueued", n, sha, { action, reason: action, task_id: out.task.id, attempt: attempts + 1, max_attempts: maxAttempts, ...(backfill ? { backfill: true } : {}) });
     note(n, "enqueued", action, action);
     return "enqueued";
   };
@@ -725,6 +727,7 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
         autofixEnabled: Boolean(rc.review_autofix?.enabled),
         attemptsUsed: Number(attemptsByPr[n]) || 0,
         maxAttempts: rc.review_autofix?.max_attempts_per_pr,
+        extraAttemptsForTestFailures: Number(rc.review_autofix?.extra_attempts_for_test_failures) || 0,
       };
       const ownerLabelled = labels.some((l) => OWNER_LABELS.includes(l.toLowerCase()));
       let unreadable = null;

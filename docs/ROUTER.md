@@ -83,6 +83,7 @@ Config (per repo, all keys optional; the block can be left out entirely):
 "review_autofix": {
   "enabled": true,
   "max_attempts_per_pr": 2,
+  "extra_attempts_for_test_failures": 1,
   "max_per_day": 10,
   "only_agent_branches": true,
   "actions": ["review_findings", "conflicts", "failing_checks", "test_failures"]
@@ -93,6 +94,7 @@ Config (per repo, all keys optional; the block can be left out entirely):
 | --- | --- | --- |
 | `enabled` | `true` | `false` turns the loop off for this repo. Nothing below does anything while it is false. |
 | `max_attempts_per_pr` | `2` | Fix tasks ever enqueued for one PR, all actions together (1 to 5). A conflict fix plus a findings fix uses both. |
+| `extra_attempts_for_test_failures` | `1` | Attempts beyond `max_attempts_per_pr` that a failed verification record (`test_failures`) may still use, because a failed test on a real device or toolchain is new evidence after the review-driven fixes (0 to 3). |
 | `max_per_day` | `10` | Fix tasks per repo per UTC day (1 to 100). Retried the next day. |
 | `only_agent_branches` | `true` | Only PRs whose head branch matches `reviewer.branch_prefixes`. `false` also looks at other same-repo PRs by an allowed author, but the worker can only continue `claude/` branches, so others are skipped (`branch_not_continuable`). |
 | `actions` | all three | Narrow the loop, for example `["review_findings"]`. |

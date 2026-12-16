@@ -384,7 +384,7 @@ test("no fix task for a fail record by a stranger, for another commit, when a la
   }
 });
 
-test("a failed test spends fix attempts like any other fix, and the PR goes to the owner when they run out", async () => {
+test("a failed test gets one fix attempt beyond the shared cap, then the PR goes to the owner", async () => {
   const w = world();
   const pr = addPr(w);
   addReview(w, 5, SHA1);
@@ -393,15 +393,28 @@ test("a failed test spends fix attempts like any other fix, and the PR goes to t
   await poll(w, cfg);
   assert.equal(fixTasks().length, 1);
   assert.deepEqual(tagsOf(w), ["cv:needs-fix"]);
-  // The fix is pushed, reviewed clean, tested again and fails again.
+  // The fix is pushed and fails again: the shared cap (1) is used, the extra attempt for a failed test is not.
+  for (const t of queue.list()) queue.finish(t.id, "done");
   pr.head.sha = SHA2;
   pr.updated_at = "pushed";
   addReview(w, 5, SHA2);
   addRecord(w, 5, SHA2, "fail");
   await poll(w, cfg);
   await poll(w, cfg);
+  assert.deepEqual(tagsOf(w), ["cv:needs-fix"]);
+  assert.equal(fixTasks().filter((t) => t.dedupe_key.includes(SHA2)).length, 1, "the extra attempt");
+  assert.equal(ledger.readEvents({ type: "review_autofix_enqueued" }).at(-1).max_attempts, 2);
+  // And fails a third time: now the owner.
+  for (const t of queue.list()) queue.finish(t.id, "done");
+  const SHA3 = "3".repeat(40);
+  pr.head.sha = SHA3;
+  pr.updated_at = "pushed again";
+  addReview(w, 5, SHA3);
+  addRecord(w, 5, SHA3, "fail");
+  await poll(w, cfg);
+  await poll(w, cfg);
   assert.deepEqual(tagsOf(w), ["cv:needs-owner"]);
-  assert.equal(fixTasks().filter((t) => t.dedupe_key.includes(SHA2)).length, 0, "no second attempt beyond the cap");
+  assert.equal(fixTasks().filter((t) => t.dedupe_key.includes(SHA3)).length, 0);
 });
 
 // ---- closed pull requests

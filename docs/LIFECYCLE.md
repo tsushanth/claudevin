@@ -84,7 +84,8 @@ The tag keeper corrects the label on its next pass if the worker did not move it
 With `test_failures` in the fix loop's actions (it is by default) and `pr_tags` on, a `fail` record for the head commit
 makes the router enqueue one follow-up task for the author agent. The task quotes the test machine's report inside a
 fence. The fix is a new commit, so the PR goes back to `cv:needs-review` and then to `cv:needs-test`, and is tested
-again. The attempts count against `review_autofix.max_attempts_per_pr`; when they are used up the PR goes to
+again. The attempts count against `review_autofix.max_attempts_per_pr`, and a failed test may use one more
+(`extra_attempts_for_test_failures`, default 1); when they are used up the PR goes to
 `cv:needs-owner`.
 
 ## Merged and deployed
