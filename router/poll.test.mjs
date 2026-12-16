@@ -468,6 +468,38 @@ test("merged agent PR -> lesson task and pr_merged ledger event; closed unmerged
   assert.equal(ledger.readEvents({ type: "pr_closed" }).length, 1);
 });
 
+test("a huge closed-PR history is never read in full: closed PRs are paged by update time and the poll stops at the watermark", async () => {
+  const w = world();
+  addPr(w, { n: 90001, ref: "claude/recent", state: "closed", merged_at: "2026-12-08T09:00:00Z", closed_at: "2026-12-08T09:00:00Z" });
+  w.pulls.at(-1).updated_at = "2026-12-08T09:00:00Z";
+  // 20,000 closed PRs, all updated more than 8 days ago (older than the 7-day first-poll window plus the 1-day margin).
+  const old = [];
+  for (let i = 0; i < 20000; i++) {
+    old.push({ number: 70000 - i, state: "closed", title: "old", body: "", user: { login: "alice" }, merged_at: "2026-09-01T00:00:00Z", closed_at: "2026-09-01T00:00:00Z", updated_at: new Date(Date.parse("2026-11-29T00:00:00Z") - i * 60_000).toISOString(), head: { ref: "claude/old", sha: "s", repo: { full_name: REPO } } });
+  }
+  const pages = [];
+  const inner = w.gh;
+  w.gh = async (args, opts) => {
+    const raw = args.find((a) => a.startsWith("repos/")) || "";
+    const [pth, query = ""] = raw.split("?");
+    const params = new URLSearchParams(query);
+    if (pth === `repos/${REPO}/pulls` && params.get("state") === "closed") {
+      w.calls.push(args.join(" "));
+      if (args.includes("--paginate")) return { code: 1, stdout: "", stderr: "test: the whole closed history was requested" };
+      const page = Number(params.get("page") || 1);
+      pages.push(page);
+      const all = [...w.pulls.filter((p) => p.state === "closed"), ...old];
+      return { code: 0, stdout: JSON.stringify(all.slice((page - 1) * 100, page * 100)), stderr: "" };
+    }
+    return inner(args, opts);
+  };
+  const r = await poll(w, mkConfig());
+  assert.ok(!r.skipped.some((s) => /error/.test(s.reason)), JSON.stringify(r.skipped));
+  assert.deepEqual(pages, [1], "page 1 already reaches the watermark: no page 2 of 201");
+  assert.deepEqual(ledger.readEvents({ type: "pr_merged" }).map((e) => e.pr_number), [90001]);
+  assert.deepEqual(tasks().map((t) => t.dedupe_key), [`lesson:${REPO}#90001`]);
+});
+
 test("router state is written atomically as router.json", async () => {
   const w = world();
   addIssue(w, { n: 60 });

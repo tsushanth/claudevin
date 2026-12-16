@@ -968,6 +968,42 @@ async function deployCheckClosedPr(ctx, repo, rc, rs, result, pr, closedStatus) 
   }
 }
 
+const CLOSED_MARGIN_MS = DAY_MS;
+const MAX_BACKFILL_FETCHES = 20;
+
+/** Closed PRs updated since `sinceMs` minus a day's margin (bounded paging, see listClosedPullsSince). */
+async function recentClosedPulls(ctx, repo, sinceMs) {
+  return (await ctx.github.listClosedPullsSince(repo, { since: sinceMs - CLOSED_MARGIN_MS }, ctx.ghDeps)) || [];
+}
+
+/**
+ * Deploy-check backfill for merged agent PRs still carrying cv:merged that closed before the recent listing's window.
+ * They are found by label (issues endpoint), not by reading the closed history; at most MAX_BACKFILL_FETCHES PRs are
+ * fetched per repo per poll and writes still count against the per-poll tag write cap, so a backlog drains over polls.
+ * PRs already decided, already in `recent`, labelled cv:deployed, closed unmerged, or not agent PRs are skipped.
+ */
+async function backfillDeployChecks(ctx, repo, rc, rs, result, prefixes, recent) {
+  if (!rc.pr_tags?.enabled) return;
+  const t = tagState(rs);
+  if (!Array.isArray(t.backfill_skip)) t.backfill_skip = [];
+  const seen = new Set((recent || []).map((pr) => pr.number));
+  const decided = t.deploy_checks && typeof t.deploy_checks === "object" ? t.deploy_checks : {};
+  const keep = (issue) =>
+    !seen.has(issue.number) &&
+    !decided[String(issue.number)] &&
+    !t.backfill_skip.includes(issue.number) &&
+    !labelOn(issue, tagFor("deployed")) &&
+    issue.pull_request?.merged_at !== null;
+  const pulls = (await ctx.github.listClosedLabelledPulls(repo, tagFor("merged"), { keep, limit: MAX_BACKFILL_FETCHES }, ctx.ghDeps)) || [];
+  for (const pr of pulls) {
+    if (!pr.merged_at || !agentBranch(pr.head?.ref, prefixes) || pr.head?.repo?.full_name !== repo) {
+      remember(t.backfill_skip, pr.number);
+      continue;
+    }
+    await deployCheckClosedPr(ctx, repo, rc, rs, result, pr, "old");
+  }
+}
+
 /**
  * Tags only, for a poll that may not enqueue anything (daily run cap reached, quota paused). Test workers and the merge
  * gate keep working then, and labels cost no model run. Watermarks are not moved, so the next full poll misses nothing.
@@ -982,12 +1018,14 @@ async function pollTagsOnly(ctx, state, result, startedAt) {
     const sinceMs = Date.parse(rs.since || "") || startedAt.getTime() - 7 * DAY_MS;
     try {
       await pollPrTags(ctx, repo, rc, rs, result, prefixes);
-      for (const pr of (await ctx.github.listPulls(repo, { state: "closed" }, ctx.ghDeps)) || []) {
+      const closed = await recentClosedPulls(ctx, repo, sinceMs);
+      for (const pr of closed) {
         if (!agentBranch(pr.head?.ref, prefixes) || pr.head?.repo?.full_name !== repo) continue;
         // Older merged PRs still carrying cv:merged get their deploy-check decision too (backfill).
         const status = (Date.parse(pr.merged_at || pr.closed_at || "") || 0) < sinceMs ? "old" : await tagClosedPr(ctx, repo, rc, rs, result, pr);
         await deployCheckClosedPr(ctx, repo, rc, rs, result, pr, status);
       }
+      await backfillDeployChecks(ctx, repo, rc, rs, result, prefixes, closed);
     } catch (err) {
       result.skipped.push({ reason: "pr_tags_error", repo, error: String(err?.message || err).slice(0, 200) });
     }
@@ -1039,9 +1077,10 @@ async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
     }
   }
 
-  // (d) lessons and (f) ledger bookkeeping for closed agent PRs
-  const closed = await github.listPulls(repo, { state: "closed" }, ghDeps);
-  for (const pr of closed || []) {
+  // (d) lessons and (f) ledger bookkeeping for closed agent PRs: only those updated since the watermark (minus a
+  // margin), never the repo's whole closed history, which can exceed gh's output cap.
+  const closed = await recentClosedPulls(ctx, repo, sinceMs);
+  for (const pr of closed) {
     if (!agentBranch(pr.head?.ref, prefixes) || pr.head?.repo?.full_name !== repo) continue;
     const n = pr.number;
     const ref = { repo, number: n };
@@ -1084,6 +1123,8 @@ async function pollPulls(ctx, repo, rc, rs, result, prefixes, startedAt) {
       remember(rs.closed, n);
     }
   }
+  // After the recent PRs, so a backlog never takes their share of the tag write cap.
+  await backfillDeployChecks(ctx, repo, rc, rs, result, prefixes, closed);
 }
 
 async function pollWiki(ctx, repo, rc, rs, result, now) {
