@@ -6,6 +6,7 @@ import { useTempState, tempDir, fakeGh } from "../test/helpers.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import * as ledger from "../lib/ledger.mjs";
 import { releaseTick, breakerFile, evaluateBreaker } from "./release.mjs";
+import { renderDecisionComment } from "../lib/owner-decision.mjs";
 import { retroFacts } from "./learn.mjs";
 import { BUILD_SETTLED_RECORD_LINE, PR_BODY_MARKER, TESTS_PASS_MARKER, REVIEW_MARKER, POLICY_ID, TESTED_POLICY_ID, VERIFIED_POLICY_ID, renderVerificationMarker } from "./policy.mjs";
 
@@ -517,4 +518,61 @@ test("config: the level cannot be loaded with revert_on_failure off, and loads w
   assert.equal(config("auto_merge_verified", { revert_on_failure: true }).repos[REPO].autonomy, "auto_merge_verified");
   assert.equal(config("auto_merge_verified").repos[REPO].autonomy, "auto_merge_verified");
   assert.equal(config("draft_only", { revert_on_failure: false }).repos[REPO].autonomy, "draft_only");
+});
+
+// ---- owner decisions (lib/owner-decision.mjs, docs/AUTONOMY.md "Owner approval")
+
+const approve = (login = "octo", at = "2026-12-12T10:40:00Z") => rec(renderDecisionComment({ action: "approve", date: "2026-12-12" }), login, at);
+
+test("an owner approval merges a restricted change through the verified rung; oversight is not asked again", async () => {
+  const s = setup({ pr: { title: "Change the pricing of the premium plan" }, comments: [rec(record()), approve()] });
+  try {
+    const r = await releaseTick(s.deps);
+    assert.deepEqual(r.actions.map((a) => a.action), ["merged"]);
+    const merge = events("release_decision").find((e) => e.decision === "merge");
+    assert.equal(merge.policy, VERIFIED_POLICY_ID);
+    assert.equal(merge.owner_decision, "approve");
+    assert.match(s.w.posts.at(-1), /The owner approved this pull request/);
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("an owner approval merges a high-risk change with Blocker and Major findings when the record passes", async () => {
+  const s = setup({ files: [{ filename: "app/src/auth/Login.kt", additions: 4, deletions: 1, status: "modified" }], findings: { Blocker: ["the token is logged"], Major: ["no retry on 401"] }, comments: [rec(record()), approve()] });
+  try {
+    const r = await releaseTick(s.deps);
+    assert.deepEqual(r.actions.map((a) => a.action), ["merged"]);
+    assert.equal(events("auto_merged")[0].policy, VERIFIED_POLICY_ID);
+    assert.equal(events("release_decision").find((e) => e.decision === "merge").risk, "high");
+  } finally {
+    s.st.cleanup();
+  }
+});
+
+test("an owner approval still needs the record, CI, no conflicts, no hold label, and never answers a factory change or a stranger", async () => {
+  const restricted = { title: "Change the pricing of the premium plan" };
+  await blockedWith({ pr: restricted, comments: [approve()] }, "no_verification", "approved, no record");
+  await blockedWith({ files: [{ filename: "docs/guide.md", additions: 4, deletions: 1, status: "modified" }], comments: [approve()] }, "no_verification", "approved low risk now needs a record too");
+  await blockedWith({ pr: restricted, comments: [rec(record(OTHER)), approve()] }, "stale_verification", "approved, record for another head");
+  await blockedWith({ pr: restricted, comments: [rec(record(SHA, "device", "fail")), approve()] }, "verification_failed", "approved, failed record");
+  await blockedWith({ pr: restricted, comments: [rec(record()), approve()], checkRuns: [{ name: "ci", status: "completed", conclusion: "failure" }] }, "checks_failing", "approved, red CI");
+  await blockedWith({ pr: { ...restricted, mergeable: false }, comments: [rec(record()), approve()] }, "not_mergeable", "approved, conflicts");
+  await blockedWith({ pr: { ...restricted, labels: [{ name: "do-not-merge" }] }, comments: [rec(record()), approve()] }, "hold_label", "approved, do-not-merge");
+  await blockedWith({ files: [{ filename: "factory/policy.mjs", additions: 4, deletions: 1, status: "modified" }], comments: [rec(record()), approve()] }, "owner_category", "approved, factory change");
+  await blockedWith({ pr: restricted, comments: [rec(record()), approve("mallory")] }, "owner_category", "a stranger's approval");
+});
+
+test("a later retry decision replaces an approval; an approval changes nothing below the verified level", async () => {
+  const retry = rec(renderDecisionComment({ action: "retry", date: "2026-12-12" }), "octo", "2026-12-12T10:50:00Z");
+  await blockedWith({ pr: { title: "Change the pricing of the premium plan" }, comments: [rec(record()), approve(), retry] }, "owner_category", "approve then retry");
+  for (const autonomy of ["auto_merge_low_risk", "auto_merge_tested"]) {
+    const s = setup({ pr: { title: "Change the pricing of the premium plan" }, comments: [rec(record()), approve()] }, autonomy);
+    try {
+      await releaseTick(s.deps);
+      assert.deepEqual(s.w.merges, [], autonomy);
+    } finally {
+      s.st.cleanup();
+    }
+  }
 });

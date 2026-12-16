@@ -303,6 +303,35 @@ are written to the ledger as `release_decision` with `policy: "auto_merge_verifi
 `stale`, `failed`, `valid`) and `verified_kinds`. The weekly retro and self-improve block counts ignore them, like the
 tested rung's.
 
+### Owner approval
+
+The owner can answer a PR that waits for a person (`cv:needs-owner`) with an owner decision: a PR comment whose first
+line is `<!-- claudevin:owner-decision action=approve|retry|close -->`, written by a login in the repo's
+`allowed_actors` (the same list as the verification record). It is PR-level, not bound to a commit, so fix commits
+pushed after it keep it. The newest decision comment by an allowed login wins; anyone else's is ignored. Post it with:
+
+```
+agentctl decide <owner/repo> <pr> approve|retry|close [--note "<text>"] [--dry]
+```
+
+On a repo at `auto_merge_verified`, an `approve` sends the PR through the verified rung whatever its risk, and the rung
+then waives what the owner accepted:
+
+| Waived with `approve` | Still required |
+| --- | --- |
+| risk class (low, medium or high; not unknown) | a passing verification record by an allowed actor for the head sha |
+| `restricted_change` (restricted area, dependencies, high risk, a `needs-owner` label) | CI: no failing or pending check, readable checks |
+| Blocker and Major review findings | GitHub reports the PR cleanly mergeable |
+| a deny-listed path in the review's deterministic checks | no `hold` or `do-not-merge` label, no standing changes-requested review |
+| the oversight approval a `restricted_change` merge would ask for | a current, complete harness review (the secret scan and size checks pass) |
+| | the repo's autonomy, the circuit breaker, the kill switch, one merge per tick, the settle time |
+| | `self_change` and `enable_autonomy` (hard floor): never waived |
+
+A low-risk PR that is approved therefore needs a record too, where it would not on the low rung. An approval changes
+nothing at the other autonomy levels. `retry` grants 2 more fix attempts (see [LIFECYCLE.md](LIFECYCLE.md#owner-decisions));
+`close` closes the PR and deletes its `claude/` branch. The merge decision carries `owner_decision: "approve"` in the
+ledger, and the merge comment says the owner approved it.
+
 ## What auto_merge_low_risk does
 
 Per repo and tick, at most one PR is handled:
@@ -359,7 +388,7 @@ Autonomy is what the policy may do; `oversight` (see [OVERSIGHT.md](OVERSIGHT.md
 it first. With the default mode `approve_key_actions`, even a PR that passes every gate waits for an `/approve`
 comment on an approval issue before it is marked ready and merged, and a deploy command waits for its own
 approval. `info_only` keeps the old behaviour (act, then tell you). Changes to the factory itself and to restricted
-areas always wait. Raising autonomy is a config edit by a human; no code does it.
+areas always wait, except that an owner approval on the PR (see "Owner approval") is the approval for a restricted area. Raising autonomy is a config edit by a human; no code does it.
 
 ## Never
 

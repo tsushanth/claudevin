@@ -13,6 +13,7 @@ import { isLightKind } from "../lib/ledger.mjs";
 import { scanForSecrets } from "../lib/guard.mjs";
 import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec, buildTestFailureSpec } from "./autofix.mjs";
 import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport, classifyRisk, classifyChange, pickHarnessReview, unforgivenFindings } from "../factory/policy.mjs";
+import { pickOwnerDecision, capWithGrant } from "../lib/owner-decision.mjs";
 import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS, capTagsOn, capTagFor, CAP_STYLE, TEST_STATES, closedTagPlan } from "../lib/pr-state.mjs";
 
 /** Label the factory puts on issues it filed while oversight is approve_all; the router leaves them alone. */
@@ -384,9 +385,28 @@ const AUTO_KEY_RE = /^auto(?:fix|conflict):(.+)#(\d+):/;
 function autofixState(rs) {
   const a = (rs.autofix = rs.autofix && typeof rs.autofix === "object" ? rs.autofix : {});
   if (!a.attempts || typeof a.attempts !== "object") a.attempts = {};
+  // Owner retry grants per PR: {id, base, at}. `base` is the attempts used when the retry decision was first seen.
+  if (!a.grants || typeof a.grants !== "object") a.grants = {};
   for (const k of ["seen", "logged", "mergeable"]) if (!Array.isArray(a[k])) a[k] = [];
   if (!a.day || typeof a.day !== "object") a.day = { date: null, count: 0 };
   return a;
+}
+
+/**
+ * Record an owner `retry` decision the first time it is seen: RETRY_GRANT more fix attempts from here, and the fix
+ * loop's "already handled" and "stopped" memory for this PR is cleared so it works the PR again. Returns true when the
+ * grant is new.
+ */
+function recordRetryGrant(a, n, decision, attemptsUsed, nowMs) {
+  const key = String(n);
+  if (!decision || decision.action !== "retry" || a.grants[key]?.id === decision.id) return false;
+  a.grants[key] = { id: decision.id, base: Number(attemptsUsed) || 0, at: nowMs };
+  const mine = (k) => k.startsWith(`${key}:`) || k.startsWith(`c:${key}:`) || k.startsWith(`v:${key}:`);
+  a.seen = a.seen.filter((k) => !mine(String(k)));
+  a.logged = a.logged.filter((k) => String(k) !== `exhausted:${key}`);
+  const keys = Object.keys(a.grants);
+  for (const k of keys.slice(0, Math.max(0, keys.length - MAX_TRACKED))) delete a.grants[k];
+  return true;
 }
 
 async function fetchChecks(ctx, repo, sha) {
@@ -480,7 +500,8 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes, opts = {})
       note(n, "skipped", reason, action);
     };
     const attempts = Number(a.attempts[n]) || 0;
-    const maxAttempts = cfg.max_attempts_per_pr + (action === "test_failures" ? cfg.extra_attempts_for_test_failures ?? 0 : 0);
+    // An owner retry decision (recorded by the tag keeper) adds RETRY_GRANT attempts; the keeper uses the same cap.
+    const maxAttempts = capWithGrant(cfg.max_attempts_per_pr + (action === "test_failures" ? cfg.extra_attempts_for_test_failures ?? 0 : 0), a.grants[n]);
     if (attempts >= maxAttempts) {
       done("review_autofix_skipped", "max_attempts_reached", { attempts, max: maxAttempts });
       if (once(`exhausted:${n}`)) {
@@ -704,7 +725,8 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
   const candidates = (open || []).filter((pr) => pr.head?.sha && pr.head?.repo?.full_name === repo && isAllowed(pr.user?.login, rc.allowed_actors) && agentBranch(pr.head?.ref, prefixes));
   const openNumbers = new Set(candidates.map((pr) => String(pr.number)));
   for (const k of Object.keys(t.seen)) if (!openNumbers.has(k)) delete t.seen[k];
-  const attemptsByPr = autofixState(rs).attempts;
+  const af = autofixState(rs);
+  const attemptsByPr = af.attempts;
 
   for (const pr of candidates) {
     const n = pr.number;
@@ -728,6 +750,7 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
         attemptsUsed: Number(attemptsByPr[n]) || 0,
         maxAttempts: rc.review_autofix?.max_attempts_per_pr,
         extraAttemptsForTestFailures: Number(rc.review_autofix?.extra_attempts_for_test_failures) || 0,
+        retryGrant: af.grants[n] || null,
       };
       const ownerLabelled = labels.some((l) => OWNER_LABELS.includes(l.toLowerCase()));
       let unreadable = null;
@@ -757,6 +780,15 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
           }
           if (!unreadable) {
             const comments = await github.listIssueComments(repo, n, ghDeps);
+            // The owner's decision (lib/owner-decision.mjs): approve accepts the risk class and the review findings;
+            // retry grants more fix attempts, recorded once so the fix loop and this keeper count the same budget.
+            const decision = pickOwnerDecision(comments, { allowedActors: rc.allowed_actors });
+            if (recordRetryGrant(af, n, decision, facts.attemptsUsed, nowMs)) {
+              facts.retryGrant = af.grants[n];
+              ledger.appendEvent({ type: "owner_retry_granted", repo, pr_number: n, head_sha: sha, comment_id: decision.id, attempts_used: facts.attemptsUsed });
+            }
+            // Only where the merge gate honours it (the verified level), so the tag never promises a merge that cannot come.
+            facts.ownerApproved = rc.autonomy === "auto_merge_verified" && decision?.action === "approve";
             const verification = pickVerification(comments, { allowedActors: rc.allowed_actors, headSha: sha });
             facts.verification = verification.state;
             if (facts.verification === "valid" && facts.reviewerEnabled) {
@@ -769,7 +801,9 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
               const files = (await github.getPullFiles(repo, n, ghDeps)) || [];
               const risk = classifyRisk({ files, repoCfg: rc, expectedFileCount: full.changed_files });
               const change = classifyChange({ labels: pr.labels, files, risk, title: pr.title });
-              facts.ownerOnly = change.category ? change.reasons.slice(0, 2).join("; ") : null;
+              // The owner's approval accepts a restricted area or high risk, never the hard floor (the factory itself).
+              const ownerOnly = facts.ownerApproved ? change.category === "self_change" : Boolean(change.category);
+              facts.ownerOnly = ownerOnly ? change.reasons.slice(0, 2).join("; ") : null;
             }
           }
         }

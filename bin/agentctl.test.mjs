@@ -313,3 +313,49 @@ test("cancel drops a queued task, refuses non-queued ones, and checks the id", (
   assert.equal(run(["cancel"]).code, 2);
   assert.equal(run(["cancel", "a", "b"]).code, 2);
 });
+
+// ---- decide (lib/owner-decision.mjs)
+
+test("decide: usage errors exit 2; a repo not in the config is refused with one JSON line", () => {
+  for (const args of [["decide"], ["decide", REPO, "7"], ["decide", "nope", "7", "approve"], ["decide", REPO, "x", "approve"], ["decide", REPO, "7", "merge"], ["decide", REPO, "7", "approve", "--bogus"]]) {
+    assert.equal(run(args).code, 2, args.join(" "));
+  }
+  const r = run(["decide", "someone/else", "7", "approve", "--dry"]);
+  assert.equal(r.code, 1);
+  assert.deepEqual(JSON.parse(r.out.trim()), { ok: false, dry: true, repo: "someone/else", pr: 7, action: "approve", error: "someone/else is not in the config" });
+  assert.match(USAGE, /decide <owner\/repo> <pr> approve\|retry\|close/);
+});
+
+test("decide --dry reads the PR and prints what it would do as one JSON line, writing nothing", async () => {
+  const prev = process.env.CLAUDEVIN_CONFIG;
+  process.env.CLAUDEVIN_CONFIG = cfgFile;
+  const writes = [];
+  const github = {
+    ghJson: async () => ({ login: "your-login" }),
+    getPull: async (repo, n) => ({ number: n, state: "open", labels: [{ name: "hold" }, { name: "cv:needs-owner" }], head: { sha: "f".repeat(40), ref: "claude/x", repo: { full_name: REPO } } }),
+    listIssueComments: async () => [],
+    commentIssue: async (...a) => writes.push(a),
+    removeLabel: async (...a) => writes.push(a),
+    updateIssue: async (...a) => writes.push(a),
+    deleteBranch: async (...a) => writes.push(a),
+  };
+  try {
+    const c = capture({ github });
+    const code = await main(["decide", REPO, "7", "approve", "--note", "looks fine", "--dry"], c.io);
+    assert.equal(code, 0, c.err.join("\n"));
+    assert.equal(c.out.length, 1);
+    const res = JSON.parse(c.out[0]);
+    assert.equal(res.ok, true);
+    assert.equal(res.dry, true);
+    assert.deepEqual(res.labels_removed, ["hold", "cv:needs-owner"]);
+    assert.match(res.would_post, /^<!-- claudevin:owner-decision action=approve -->\nOwner approved via the decision page on \d{4}-\d{2}-\d{2}\. looks fine$/);
+    assert.deepEqual(writes, []);
+    // A gh login outside allowed_actors is refused, as JSON.
+    const bad = capture({ github: { ...github, ghJson: async () => ({ login: "stranger" }) } });
+    assert.equal(await main(["decide", REPO, "7", "close", "--dry"], bad.io), 1);
+    assert.match(JSON.parse(bad.out[0]).error, /not in your-org\/your-repo's allowed_actors/);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDEVIN_CONFIG;
+    else process.env.CLAUDEVIN_CONFIG = prev;
+  }
+});

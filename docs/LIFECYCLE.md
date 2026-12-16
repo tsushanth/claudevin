@@ -15,7 +15,7 @@ to the fix worker, and the tags of merged PRs.
 | `cv:needs-test` | a test worker | the review for the head commit is clean and no verification record exists for the head commit |
 | `cv:testing` | a test worker, in progress | a test worker set it as its claim. The tag keeper keeps it while the PR would otherwise be `cv:needs-test` |
 | `cv:ready-to-merge` | the merge gate | a verification record by an allowed actor says `pass` for the head commit and nothing above applies |
-| `cv:needs-owner` | a person | the PR carries `hold`, `do-not-merge` or `needs-owner`; or something needs fixing and the fix attempts are used up or the fix loop is off for the repo; or the test passed but the merge gate leaves the change to a person (high risk, dependencies, a restricted area, the factory itself), or still counts a review finding the test does not answer |
+| `cv:needs-owner` | a person | the PR carries `hold`, `do-not-merge` or `needs-owner`; or something needs fixing and the fix attempts are used up or the fix loop is off for the repo; or the test passed but the merge gate leaves the change to a person (high risk, dependencies, a restricted area, the factory itself), or still counts a review finding the test does not answer. An owner decision answers it (see "Owner decisions") |
 
 Findings that only say "this could not be built or tested" do not send a PR to the fix worker: a model cannot settle
 them, a test can. Such a PR goes to `cv:needs-test`.
@@ -87,6 +87,33 @@ fence. The fix is a new commit, so the PR goes back to `cv:needs-review` and the
 again. The attempts count against `review_autofix.max_attempts_per_pr`, and a failed test may use one more
 (`extra_attempts_for_test_failures`, default 1); when they are used up the PR goes to
 `cv:needs-owner`.
+
+## Owner decisions
+
+A PR in `cv:needs-owner` waits for the owner. The owner answers with `agentctl decide` (run where `gh` is signed in as a
+login in the repo's `allowed_actors`, e.g. the Mac mini):
+
+```
+agentctl decide <owner/repo> <pr> approve|retry|close [--note "<text>"] [--dry]
+```
+
+It posts a decision comment (first line `<!-- claudevin:owner-decision action=approve|retry|close -->`, then "Owner
+approved via the decision page on <date>. <note>" or the like), and prints one JSON line. `--dry` reads and prints what
+it would do, writing nothing. Running it again with the same action and note posts nothing new. Repos not in the config
+are refused. The newest decision by an allowed login counts; it is not bound to a commit.
+
+- `approve`: takes `hold`, `needs-owner` and `cv:needs-owner` off. On a repo at `auto_merge_verified` (the only level
+  whose merge gate honours it) the tag keeper then no longer sends the PR to the owner for a restricted area, high risk or review findings the test does not settle (a change to the factory itself
+  still goes to the owner). Findings left when the fix attempts are used up are accepted. A PR with findings and
+  attempts left still goes to `cv:needs-fix`; once a test passes it is `cv:ready-to-merge`, and the merge gate waives
+  what the owner accepted but still needs the passing record, CI and the rest ([AUTONOMY.md](AUTONOMY.md#owner-approval)).
+- `retry`: takes the same labels off and grants 2 more fix attempts, beyond whatever the PR had used when the keeper
+  first saw the decision (and at least beyond `max_attempts_per_pr` plus the test-failure extra). The keeper records the
+  grant in router state (`autofix.grants`, ledger `owner_retry_granted`) and clears the fix loop's memory of that PR, so
+  a conflicting, failing or findings PR goes back to `cv:needs-fix` and the fix loop works it again. The keeper and the
+  fix loop count the same budget. A second retry needs a new decision (pass a different `--note`).
+- `close`: comments "Closed by owner decision. <note>", closes the PR and deletes its branch when it is a `claude/`
+  branch of the same repo. A PR already closed gets no second comment.
 
 ## Merged and deployed
 

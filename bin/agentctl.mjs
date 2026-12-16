@@ -27,6 +27,11 @@ commands:
   pause <hours>                  stop starting new runs for N hours
   resume                         clear a pause
   deployed <owner/repo> [--through <pr>]  record a deploy: that repo's merged PRs go from cv:merged to cv:deployed (deploys nothing)
+  decide <owner/repo> <pr> approve|retry|close [--note <text>] [--dry]
+                                 apply the owner's decision on a PR: approve (accept its risk and findings; the
+                                 merge gate still needs a passing verification, CI and the rest), retry (2 more fix
+                                 attempts) or close (close it, delete its claude/ branch). Prints one JSON line.
+                                 --dry reads and prints what it would do, writes nothing
   config-check                   validate config, gh login and the claude binary
   factory [--once]               run the factory tick (scouts, planner, release policy, learning)
   factory status                 show weights, open proposals and the last tick
@@ -329,6 +334,37 @@ async function cmdDeployed(args, io) {
   io.out(marked.length ? `recorded as deployed: ${marked.map((n) => `#${n}`).join(", ")}` : "nothing to record: no merged pull request carries cv:merged");
   if (left.length) io.out(`left as cv:merged (merged after #${through}): ${left.map((n) => `#${n}`).join(", ")}`);
   return 0;
+}
+
+async function cmdDecide(args, io) {
+  const { positional, flags } = parseArgs(args, { note: "string", dry: "bool" });
+  if (positional.length !== 3) throw new UsageError("decide needs <owner/repo> <pr> approve|retry|close");
+  const [repo, prText, action] = positional;
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new UsageError("decide needs <owner/repo>");
+  const number = Number(prText);
+  if (!Number.isInteger(number) || number < 1) throw new UsageError("decide needs a pull request number");
+  if (!["approve", "retry", "close"].includes(action)) throw new UsageError("the decision must be approve, retry or close");
+  const dry = Boolean(flags.dry);
+  // Every outcome, a refusal included, is one JSON line on stdout, so a page or script can read it.
+  const fail = (error) => {
+    io.out(JSON.stringify({ ok: false, dry, repo, pr: number, action, error: String(error).slice(0, 300) }));
+    return 1;
+  };
+  const { loadConfig } = await loadModule("lib/config.mjs", io);
+  const rc = loadConfig().repos?.[repo];
+  if (!rc) return fail(`${repo} is not in the config`);
+  const decide = await loadModule("lib/owner-decision.mjs", io);
+  const ledger = dry ? null : await loadModule("lib/ledger.mjs", io);
+  try {
+    const result = await decide.applyDecision(
+      { repo, number, action, note: flags.note || "", dry, allowedActors: rc.allowed_actors || [], now: new Date() },
+      { ...(io.github ? { github: io.github } : {}), ...(ledger ? { appendEvent: ledger.appendEvent } : {}) },
+    );
+    io.out(JSON.stringify(result));
+    return 0;
+  } catch (err) {
+    return fail(err?.message || err);
+  }
 }
 
 async function cmdReport(args, io) {
@@ -635,6 +671,8 @@ export async function main(argv, overrides = {}) {
         return await cmdResume(rest, io);
       case "deployed":
         return await cmdDeployed(rest, io);
+      case "decide":
+        return await cmdDecide(rest, io);
       case "config-check":
         return await cmdConfigCheck(rest, io);
       case "factory":
