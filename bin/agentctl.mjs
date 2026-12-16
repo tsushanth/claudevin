@@ -156,7 +156,12 @@ async function cmdPoll(args, io) {
     try {
       const r = await pollOnce();
       io.out(`poll: enqueued ${r?.enqueued?.length ?? 0}, skipped ${r?.skipped?.length ?? 0}`);
-      for (const s of r?.skipped ?? []) io.out(`  skipped: ${s.reason ?? "unknown"}`);
+      for (const s of r?.skipped ?? []) {
+        // Say which repo and why: a bare "skipped: error" every poll hid two failing repos for days.
+        const where = [s.repo, s.number ? `#${s.number}` : ""].filter(Boolean).join("");
+        const why = s.error || s.why || "";
+        io.out(`  skipped: ${s.reason ?? "unknown"}${where ? ` ${where}` : ""}${why ? `: ${String(why).replace(/\s+/g, " ").slice(0, 200)}` : ""}`);
+      }
     } catch (err) {
       if (!flags.loop) throw err;
       io.err(`poll failed: ${String(err?.message ?? err).slice(0, 200)}`);
