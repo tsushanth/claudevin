@@ -142,6 +142,8 @@ It then prints which of those PRs still need a hands-on check (next section).
 Deploys of merged PRs stay manual (owner decision 2026-12-15), and one deploy carries many merged PRs. Whoever deploys,
 a person or a Claude session, has to know which of them nobody has exercised yet. The tag keeper marks those.
 
+A repo can count green CI as tested: set `"deploy_check": { "ci_counts_as_tests": true }` in its config. Then, when every check run and status at the merged commit passed, that stands in for a kind=tests record, and a change to the factory itself is no longer a reason on its own. Owner approvals, review findings left open at merge, and restricted or high-risk changes still call for a check. The owner turned this on for claudevin itself (2026-12-15).
+
 ### When a check is needed
 
 When the tag keeper sees a merged PR carrying `cv:merged` (`lib/deploy-check.mjs`, `deployCheckDecision`), it decides
