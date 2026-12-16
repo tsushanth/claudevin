@@ -393,6 +393,7 @@ function deployWorld() {
   const github = {
     ghJson: async () => ({ login: "your-login" }),
     listPulls: async (repo, { state }) => pulls.filter((p) => p.state === state),
+    listClosedLabelledPulls: async (repo, label, { keep = () => true } = {}) => pulls.filter((p) => p.state === "closed" && (p.labels || []).some((l) => l.name === label) && keep(p)),
     getPull: async (repo, n) => ({ ...pulls.find((p) => p.number === n), merged: true, changed_files: 1 }),
     getPullFiles: async () => [{ filename: "src/a.js", status: "modified", additions: 2, deletions: 1 }],
     listReviews: async () => [],

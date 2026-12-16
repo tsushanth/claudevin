@@ -39,6 +39,9 @@ function mkConfig({ tags = true, autofix = { enabled: false }, reviewer = true, 
   });
 }
 
+// A label write bumps updated_at like GitHub does: a real timestamp, unique per write (the closed listing filters on it).
+const bumped = (w) => new Date(T0.getTime() - 3_600_000 + w.writes.length * 1000).toISOString();
+
 // A fake GitHub that applies label writes, so a second poll sees what the first one did.
 function world() {
   const w = { pulls: [], files: {}, reviews: {}, comments: {}, checkRuns: {}, mergeable: {}, repoLabels: [], calls: [], writes: [] };
@@ -63,7 +66,7 @@ function world() {
       if ((m = rest.match(/^\/issues\/(\d+)\/labels$/))) {
         const p = w.pulls.find((x) => x.number === Number(m[1]));
         for (const name of JSON.parse(opts.input || "{}").labels || []) if (!p.labels.some((l) => l.name === name)) p.labels.push({ name });
-        p.updated_at = `bumped-${w.writes.length}`;
+        p.updated_at = bumped(w);
         return ok({});
       }
       return ok({});
@@ -73,7 +76,7 @@ function world() {
       if ((m = rest.match(/^\/issues\/(\d+)\/labels\/(.+)$/))) {
         const p = w.pulls.find((x) => x.number === Number(m[1]));
         p.labels = p.labels.filter((l) => l.name !== decodeURIComponent(m[2]));
-        p.updated_at = `bumped-${w.writes.length}`;
+        p.updated_at = bumped(w);
         return ok({});
       }
     }
@@ -81,7 +84,14 @@ function world() {
       w.writes.push(line);
       return ok({});
     }
-    if (rest === "/issues" || rest === "/issues/comments" || rest === "/pulls/comments") return ok([]);
+    if (rest === "/issues") {
+      // Closed PRs by label, as the issues endpoint lists them (with a pull_request member); no plain issues here.
+      const q = new URLSearchParams(raw.split("?")[1] || "");
+      if (q.get("state") !== "closed" || !q.get("labels")) return ok([]);
+      const hits = w.pulls.filter((p) => p.state === "closed" && p.labels.some((l) => l.name === q.get("labels")));
+      return ok(hits.map((p) => ({ number: p.number, state: p.state, labels: p.labels, pull_request: { merged_at: p.merged_at } })));
+    }
+    if (rest === "/issues/comments" || rest === "/pulls/comments") return ok([]);
     if (rest === "/pulls") return ok(w.pulls.filter((p) => p.state === (new URLSearchParams(raw.split("?")[1] || "").get("state") || "open")));
     if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/))) return ok(w.reviews[m[1]] || []);
     if ((m = rest.match(/^\/issues\/(\d+)\/comments$/))) return ok(w.comments[m[1]] || []);
@@ -652,6 +662,25 @@ test("backfill: an older merged PR still carrying cv:merged gets its deploy chec
   assert.deepEqual(ancient.labels.map((l) => l.name), []);
   assert.deepEqual(checked.labels.map((l) => l.name), ["cv:merged", "cv:checked"], "a check a person recorded is not undone");
   assert.equal(deployChecks(w, 4).length + deployChecks(w, 5).length + deployChecks(w, 6).length, 0);
+});
+
+test("backfill finds a cv:merged PR last updated long ago through the label listing, never the whole closed history", async () => {
+  const w = world();
+  const old = addMerged(w, { n: 3, labels: ["cv:merged"], at: "2026-10-20T10:00:00Z", body: "no summary here" });
+  old.updated_at = "2026-10-20T10:00:00Z";
+  const human = addMerged(w, { n: 4, labels: ["cv:merged"], at: "2026-10-21T10:00:00Z" });
+  Object.assign(human, { updated_at: "2026-10-21T10:00:00Z", head: { ...human.head, ref: "feature/by-hand" } });
+  await poll(w, mkConfig());
+  assert.deepEqual(old.labels.map((l) => l.name), ["cv:merged", "cv:check-after-deploy"]);
+  assert.equal(deployChecks(w, 4).length, 0, "not an agent PR");
+  assert.ok(!w.calls.some((c) => /pulls\?.*state=closed/.test(c) && c.includes("--paginate")), "the closed history is never paginated");
+  assert.ok(w.calls.some((c) => /issues\?state=closed&labels=cv%3Amerged/.test(c)));
+  // Later polls fetch neither PR again: #3 is decided, #4 is remembered as not an agent PR.
+  const fetches = () => w.calls.filter((c) => /pulls\/(3|4)$/.test(c)).length;
+  const before = fetches();
+  assert.ok(before >= 2, "both were fetched once by number");
+  await poll(w, mkConfig(), new Date(T0.getTime() + 60_000));
+  assert.equal(fetches(), before);
 });
 
 test("deploy checks count against the per-poll tag write cap and the rest follow on later polls", async () => {
