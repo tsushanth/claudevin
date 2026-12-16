@@ -42,7 +42,9 @@ export const NOTE_MARKER = "<!-- claudevin:note -->";
 const CONTINUE_BRANCH_RE = /^claude\/[A-Za-z0-9._\/-]+$/;
 const SYSTEM_APPEND =
   "You are running headless inside an automated harness. Do not commit, push or open a pull request; " +
-  "the harness does that. Network access is limited to package registries for build and test tools; do not fetch anything else. Stop when the task is done.";
+  "the harness does that. Network access is limited to package registries for build and test tools; do not fetch anything else. " +
+  // lib/deploy-check.mjs lifts this sentence into the deploy checklist the person deploying reads.
+  "End your final message with one line that starts with \"To verify,\" and says, in plain steps a person can follow in the running app or service, how to check by hand that the change works (which screen or command, what to do, what should happen). Stop when the task is done.";
 
 /** Identity used for task commits (no operator identity). */
 export const COMMIT_IDENTITY = ["-c", "user.name=claudevin", "-c", "user.email=noreply@users.noreply.github.com"];
