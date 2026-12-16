@@ -7,6 +7,7 @@ import * as ledger from "../lib/ledger.mjs";
 import * as queue from "../lib/queue.mjs";
 import { renderReview } from "../knowledge/reviewer.mjs";
 import { renderVerificationMarker } from "../factory/policy.mjs";
+import { renderDecisionComment } from "../lib/owner-decision.mjs";
 import { pollOnce } from "./poll.mjs";
 
 const REPO = "acme/widgets";
@@ -22,13 +23,14 @@ beforeEach(() => {
 });
 afterEach(() => st.cleanup());
 
-function mkConfig({ tags = true, autofix = { enabled: false }, reviewer = true, cap = null } = {}) {
+function mkConfig({ tags = true, autofix = { enabled: false }, reviewer = true, cap = null, autonomy = undefined } = {}) {
   return normalizeConfig({
     owner_login: "alice",
     limits: { max_runs_per_day: 50 },
     repos: {
       [REPO]: {
         allowed_actors: ["alice"],
+        ...(autonomy ? { autonomy } : {}),
         reviewer: { enabled: reviewer, branch_prefixes: ["claude/"] },
         review_autofix: autofix,
         ...(tags ? { pr_tags: { enabled: true, ...(cap ? { test_capability: cap } : {}) } } : {}),
@@ -504,4 +506,88 @@ test("a passing test does not make a PR ready when the gate still counts a revie
   addRecord(w2, 5, SHA1, "pass");
   await poll(w2, mkConfig({ autofix: AUTOFIX_ON }));
   assert.deepEqual(tagsOf(w2), ["cv:ready-to-merge"], "a finding the record answers is forgiven, as by the gate");
+});
+
+// ---- owner decisions (lib/owner-decision.mjs)
+
+const VERIFIED = "auto_merge_verified";
+function addDecision(w, n, action, { user = "alice", at = "2026-12-14T09:30:00Z" } = {}) {
+  (w.comments[n] ||= []).push({ id: rid++, body: renderDecisionComment({ action, date: "2026-12-14" }), user: { login: user }, created_at: at });
+  w.pulls.find((p) => p.number === n).updated_at = `decided-${rid}`;
+}
+
+test("an owner approval makes a tested restricted or high-risk PR ready to merge; a stranger's approval does not", async () => {
+  const w = world();
+  addPr(w);
+  addReview(w, 5, SHA1);
+  addRecord(w, 5, SHA1, "pass");
+  w.files[5] = [{ filename: "package-lock.json", status: "modified", additions: 4, deletions: 4 }];
+  addDecision(w, 5, "approve", { user: "mallory" });
+  await poll(w, mkConfig({ autonomy: VERIFIED }));
+  assert.deepEqual(tagsOf(w), ["cv:needs-owner"]);
+  addDecision(w, 5, "approve");
+  await poll(w, mkConfig());
+  assert.deepEqual(tagsOf(w), ["cv:needs-owner"], "below the verified level the gate ignores an approval, so the keeper does too");
+  w.pulls[0].updated_at = "recheck";
+  await poll(w, mkConfig({ autonomy: VERIFIED }));
+  assert.deepEqual(tagsOf(w), ["cv:ready-to-merge"]);
+  assert.match(events().at(-1).reason, /owner approved/);
+});
+
+test("an owner approval accepts review findings the test does not settle, but never the factory itself", async () => {
+  const w = world();
+  addPr(w);
+  addReview(w, 5, SHA1, [{ severity: "major", file: "src/a.js", note: "Nothing has been compiled or tested because the agent's Bash calls were denied. " + "Check the state names. ".repeat(30) }]);
+  addRecord(w, 5, SHA1, "pass");
+  addDecision(w, 5, "approve");
+  await poll(w, mkConfig({ autofix: AUTOFIX_ON, autonomy: VERIFIED }));
+  assert.deepEqual(tagsOf(w), ["cv:ready-to-merge"]);
+  const w2 = world();
+  addPr(w2);
+  addReview(w2, 5, SHA1);
+  addRecord(w2, 5, SHA1, "pass");
+  w2.files[5] = [{ filename: "factory/policy.mjs", status: "modified", additions: 1, deletions: 1 }];
+  addDecision(w2, 5, "approve");
+  await poll(w2, mkConfig({ autonomy: VERIFIED }));
+  assert.deepEqual(tagsOf(w2), ["cv:needs-owner"]);
+  assert.match(events().at(-1).reason, /factory itself/);
+});
+
+test("an owner retry grants 2 more fix attempts: the keeper and the fix loop agree, then the PR goes back to the owner", async () => {
+  const w = world();
+  const pr = addPr(w);
+  addReview(w, 5, SHA1, MAJOR);
+  const cfg = mkConfig({ autofix: { enabled: true, max_attempts_per_pr: 1 } });
+  await poll(w, cfg);
+  assert.equal(fixTasks().length, 1);
+  const push = (sha) => {
+    for (const t of queue.list()) queue.finish(t.id, "done");
+    pr.head.sha = sha;
+    pr.updated_at = `pushed-${sha.slice(0, 1)}`;
+    addReview(w, 5, sha, MAJOR);
+  };
+  push(SHA2);
+  await poll(w, cfg);
+  assert.deepEqual(tagsOf(w), ["cv:needs-owner"], "the cap of 1 is used");
+  assert.equal(fixTasks().length, 1);
+
+  addDecision(w, 5, "retry");
+  await poll(w, cfg);
+  assert.equal(ledger.readEvents({ type: "owner_retry_granted" }).length, 1);
+  assert.deepEqual(tagsOf(w), ["cv:needs-fix"]);
+  assert.equal(fixTasks().filter((t) => t.dedupe_key.includes(SHA2)).length, 1, "the fix loop works the same head again");
+  assert.equal(ledger.readEvents({ type: "review_autofix_enqueued" }).at(-1).max_attempts, 3);
+
+  const SHA3 = "3".repeat(40);
+  push(SHA3);
+  await poll(w, cfg);
+  assert.deepEqual(tagsOf(w), ["cv:needs-fix"]);
+  assert.equal(fixTasks().filter((t) => t.dedupe_key.includes(SHA3)).length, 1, "the second granted attempt");
+
+  const SHA4 = "4".repeat(40);
+  push(SHA4);
+  await poll(w, cfg);
+  assert.deepEqual(tagsOf(w), ["cv:needs-owner"]);
+  assert.equal(fixTasks().filter((t) => t.dedupe_key.includes(SHA4)).length, 0);
+  assert.equal(ledger.readEvents({ type: "owner_retry_granted" }).length, 1, "the same decision is granted once");
 });

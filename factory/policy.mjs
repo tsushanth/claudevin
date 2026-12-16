@@ -595,6 +595,18 @@ export function parseReviewBody(body) {
 }
 
 /**
+ * Names of the deterministic review checks that FAIL in a review body ("Deny-listed paths", "Secret scan of the diff",
+ * "Diff size"), in order.
+ * @param {string} body
+ * @returns {string[]}
+ */
+export function failedDeterministicChecks(body) {
+  const re = /^- (Deny-listed paths|Secret scan of the diff|Diff size): FAIL/gim;
+  const text = String(body || "").replace(/\r\n?/g, "\n");
+  return [...text.matchAll(re)].map((m) => m[1]);
+}
+
+/**
  * Pick the harness review that counts: carries the review marker and was written by an allowed
  * actor (anyone can paste the marker). Prefers the newest review for `headSha`; otherwise the newest
  * trusted review, which the caller will see as stale.
@@ -620,6 +632,8 @@ export function pickHarnessReview(reviews, { allowedActors = [], headSha = "" } 
     majors: p.majors,
     tests_ok: p.tests_ok,
     deterministic_ok: p.deterministic_ok,
+    // Which deterministic checks failed, by name. Only read by the verified rung with an owner approval.
+    failed_checks: failedDeterministicChecks(r.body),
     // Only read by the verified rung, and only when a valid verification record exists.
     env_majors: unverifiableMajorCount(r.body, p.majors),
     // Also only read by the verified rung, and only with a valid record that states the build succeeded.
@@ -728,6 +742,11 @@ export function mayAutoMergeTested(input = {}) {
  * @param {object} input everything mayAutoMerge takes (`testsPassed` is only used to refuse a recorded failure), plus:
  * @param {{state:string, head_sha?:string|null, author?:string|null}|null} input.verification result of pickVerification()
  * @param {{category:string|null}} input.change result of classifyChange()
+ * @param {boolean} [input.ownerApproved] the newest owner decision on the PR is `approve` (lib/owner-decision.mjs). The
+ *   owner then accepts the risk class (low, medium or high), a restricted_change category, Blocker and Major findings,
+ *   and a deny-listed path in the deterministic checks. Everything else still holds: the verification record for this
+ *   head, CI, mergeability, hold labels, the autonomy level, the breaker, the secret scan and size checks, and the
+ *   self_change hard floor.
  * @returns {{ok:boolean, reasons:string[], codes:string[], forgiven:{unverifiable:number, build_settled:number}}} `forgiven` is
  *   how many Major findings were forgiven, per class, for the ledger and the merge comment
  */
@@ -739,6 +758,8 @@ function evaluate(input, rung) {
   const tested = rung === "tested";
   const verified = rung === "verified";
   const medium = tested || verified; // the two medium-risk rungs share the strict gates
+  // The owner's approval only counts on the verified rung: it never relaxes the low-risk or tested rungs.
+  const approved = verified && input?.ownerApproved === true;
   const codes = [];
   const reasons = [];
   let forgiven = { unverifiable: 0, build_settled: 0 };
@@ -786,7 +807,9 @@ function evaluate(input, rung) {
     if (changesRequested) block("changes_requested", "a reviewer requested changes");
     if (medium ? pr.mergeable !== true : pr.mergeable === false) block("not_mergeable", medium ? "GitHub does not report the PR as cleanly mergeable (conflicts or not computed yet)" : "GitHub reports merge conflicts");
 
-    if (medium) {
+    if (approved) {
+      if (!["low", "medium", "high"].includes(risk?.risk)) block("risk_unknown", `risk is ${risk?.risk ?? "unknown"}; the owner's approval covers low, medium and high risk only`);
+    } else if (medium) {
       if (risk?.risk !== "medium") block("risk_not_medium", `risk is ${risk?.risk ?? "unknown"}; this rung only handles medium risk (low goes through the low-risk rung, high never auto-merges)`);
     } else if (risk?.risk !== "low") {
       block("risk_not_low", `risk is ${risk?.risk ?? "unknown"}, only low risk may auto-merge`);
@@ -814,7 +837,7 @@ function evaluate(input, rung) {
         if (review.model_ok !== true) block("review_incomplete", "the review did not include a model review (it was skipped)");
         // The medium rungs also treat a missing or non-numeric count as a finding.
         const bad = (n) => (medium ? !Number.isInteger(n) || n > 0 : (n || 0) > 0);
-        if (bad(review.blockers)) block("blocker_finding", `the review has ${review.blockers} blocker finding(s)`);
+        if (!approved && bad(review.blockers)) block("blocker_finding", `the review has ${review.blockers} blocker finding(s)`);
         // The verified rung forgives two classes of Major finding, and only against a valid verification record for this
         // head sha. "unverifiable": the review environment could not build or test (env_majors). "build_settled": the
         // finding only doubts that the code compiles or that an API, signature or type exists, which a successful
@@ -826,7 +849,7 @@ function evaluate(input, rung) {
         const buildForgiven = buildRecord && Number.isInteger(review.build_majors) && review.build_majors > 0 ? Math.min(review.build_majors, review.majors - envForgiven) : 0;
         forgiven = { unverifiable: envForgiven, build_settled: buildForgiven };
         const forgivenTotal = envForgiven + buildForgiven;
-        if (bad(Number.isInteger(review.majors) ? review.majors - forgivenTotal : review.majors)) {
+        if (!approved && bad(Number.isInteger(review.majors) ? review.majors - forgivenTotal : review.majors)) {
           const parts = [];
           if (envForgiven) parts.push(`${envForgiven} only say the work could not be built or tested`);
           if (buildForgiven) parts.push(`${buildForgiven} only doubt that it builds, settled by the verified build`);
@@ -836,7 +859,10 @@ function evaluate(input, rung) {
             `the review has ${review.majors} major finding(s)${parts.length ? ` (forgiven: ${parts.join("; ")})` : ""}${unsettled ? ` (${review.build_majors} look settled by a build, but the verification record does not state the build succeeded: it needs the line "${BUILD_SETTLED_RECORD_LINE}" or kind=tests)` : ""}`,
           );
         }
-        if (medium ? review.deterministic_ok !== true : review.deterministic_ok === false) block("review_checks_failed", "a deterministic review check failed");
+        // With the owner's approval a deny-listed path (the high-risk class it accepts) is not a failure; the secret
+        // scan and the size check still are, and so is a review whose checks cannot be read.
+        const ownerAccepted = approved && review.deterministic_ok !== true && Array.isArray(review.failed_checks) && review.failed_checks.length > 0 && review.failed_checks.every((c) => c === "Deny-listed paths");
+        if (!ownerAccepted && (medium ? review.deterministic_ok !== true : review.deterministic_ok === false)) block("review_checks_failed", "a deterministic review check failed");
         if (review.tests_ok === false) block("tests_failed", "the review states the tests are failing");
       }
     }
@@ -858,7 +884,7 @@ function evaluate(input, rung) {
       if (pending.length) block("checks_pending", `pending check(s): ${pending.map((c) => c.name).slice(0, 5).join(", ")}`);
     }
     if (tested) testedExtras(input, block);
-    if (verified) verifiedExtras(input, sha, block);
+    if (verified) verifiedExtras({ ...input, approved }, sha, block);
   } catch (err) {
     block("policy_error", `policy evaluation failed: ${String(err?.message || err).slice(0, 120)}`);
   }
@@ -901,7 +927,7 @@ function verifiedEvidence({ checks }, block) {
 }
 
 /** Gates only the verified rung has: config fit, the verification record for THIS head sha, and the owner-category floor. */
-function verifiedExtras({ repoCfg, verification, change }, sha, block) {
+function verifiedExtras({ repoCfg, verification, change, approved }, sha, block) {
   for (const p of verifiedRungProblems(repoCfg)) block("revert_disabled", p);
   const v = verification && typeof verification === "object" ? verification : null;
   if (!v || v.state === "none" || !["stale", "failed", "valid"].includes(v.state)) {
@@ -914,7 +940,8 @@ function verifiedExtras({ repoCfg, verification, change }, sha, block) {
     block("no_verification", "the verification record was not written by an allowed actor");
   }
   if (!change || typeof change !== "object" || !("category" in change)) block("change_unclassified", "the change category was not determined");
-  else if (change.category) block("owner_category", `the change is a ${change.category} and always needs a human`);
+  // The owner's approval answers a restricted_change; self_change is a hard floor it never answers.
+  else if (change.category && !(approved && change.category === "restricted_change")) block("owner_category", `the change is a ${change.category} and always needs a human`);
 }
 
 /** Gates only the tested rung has: config fit, scope, owner-category, and the one-per-day cap. */

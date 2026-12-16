@@ -40,6 +40,7 @@ import {
   hasChangesRequested,
   classifyChange,
 } from "./policy.mjs";
+import { pickOwnerDecision } from "../lib/owner-decision.mjs";
 import { gate as oversightGate, resolveOversight, requiresApproval, DENIED_LABEL } from "./oversight.mjs";
 
 /** Every comment the harness posts starts with this line (the router ignores such comments). */
@@ -713,14 +714,8 @@ async function evaluateTested({ repo, repoCfg, cfg, pr, sha, files, review, chec
  * Evaluate the verified rung for a medium-risk PR. Reads the PR's comments (one call) for the verification record; an
  * unreadable comment list is "no verification", never an exception, so the PR is simply not merged.
  */
-async function evaluateVerified({ repo, cfg, pr, sha, review, checks, reviews, risk, change, breaker, d }) {
-  let verification;
-  try {
-    const comments = (await d.github.listIssueComments(repo, pr.number, d.ghDeps)) || [];
-    verification = pickVerification(comments, { allowedActors: cfg.allowed_actors, headSha: sha });
-  } catch {
-    verification = { state: "unreadable", head_sha: null, kinds: [], author: null };
-  }
+async function evaluateVerified({ cfg, pr, sha, review, checks, reviews, risk, change, breaker, comments, ownerApproved, d }) {
+  const verification = Array.isArray(comments) ? pickVerification(comments, { allowedActors: cfg.allowed_actors, headSha: sha }) : { state: "unreadable", head_sha: null, kinds: [], author: null };
   const verdict = mayAutoMergeVerified({
     pr,
     review,
@@ -728,6 +723,7 @@ async function evaluateVerified({ repo, cfg, pr, sha, review, checks, reviews, r
     testsPassed: parseTestsMarker(pr.body),
     verification,
     change,
+    ownerApproved,
     repoCfg: cfg,
     risk,
     breaker,
@@ -769,15 +765,29 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   // Oversight category of this change: touching the factory itself or a restricted area always needs a human.
   const change = classifyChange({ labels: pr.labels, files, risk, title: pr.title });
   const testedActive = effective === "auto_merge_tested" && risk.risk === "medium";
+  // On the verified level the PR's comments carry the verification record and the owner's decision (one read). An
+  // unreadable list is "no verification" and "no decision", never an exception.
+  let comments = null;
+  if (effective === "auto_merge_verified") {
+    try {
+      comments = (await d.github.listIssueComments(repo, number, d.ghDeps)) || [];
+    } catch {
+      comments = null;
+    }
+  }
+  const decision = comments ? pickOwnerDecision(comments, { allowedActors: repoCfg.allowed_actors }) : null;
+  // An owner approval sends the PR through the verified rung whatever its risk, so it still needs a passing
+  // verification record for its head; the rung then waives what the owner accepted (factory/policy.mjs).
+  const ownerApproved = decision?.action === "approve";
   // The medium-risk rung is evaluated for every medium PR, enabled or not: when it is not enabled this is the dry run.
-  const verifiedActive = effective === "auto_merge_verified" && risk.risk === "medium";
+  const verifiedActive = effective === "auto_merge_verified" && (risk.risk === "medium" || ownerApproved);
   // A repo on the verified level has its own rung for medium PRs: the tested rung's dry run is not run for it.
   const tested = risk.risk === "medium" && !verifiedActive ? await evaluateTested({ repo, repoCfg, cfg, pr, sha, files, review, checks, reviews, risk, change, breaker, active: testedActive, d }) : null;
-  const verified = verifiedActive ? await evaluateVerified({ repo, cfg, pr, sha, review, checks, reviews, risk, change, breaker, d }) : null;
+  const verified = verifiedActive ? await evaluateVerified({ cfg, pr, sha, review, checks, reviews, risk, change, breaker, comments, ownerApproved, d }) : null;
   const verdict = testedActive ? tested.verdict : verifiedActive ? verified.verdict : lowVerdict;
   const policy = testedActive ? TESTED_POLICY_ID : verifiedActive ? VERIFIED_POLICY_ID : POLICY_ID;
   // Evidence the medium rungs add to their ledger decisions.
-  const rungExtra = testedActive ? { scope: tested.scope.stats } : verifiedActive ? { verification: verified.verification.state, verified_kinds: verified.verification.kinds, build_settled_record: verified.verification.build_settled === true, forgiven_majors: verified.verdict.forgiven ?? { unverifiable: 0, build_settled: 0 } } : {};
+  const rungExtra = testedActive ? { scope: tested.scope.stats } : verifiedActive ? { verification: verified.verification.state, verified_kinds: verified.verification.kinds, build_settled_record: verified.verification.build_settled === true, forgiven_majors: verified.verdict.forgiven ?? { unverifiable: 0, build_settled: 0 }, ...(ownerApproved ? { owner_decision: "approve", owner_decision_comment: decision.id ?? null } : {}) } : {};
   const record = (decision, extra = {}, as = { verdict, policy }) => {
     const key = `${repo}#${number}@${sha}|${as.policy}|${decision}|${as.verdict.codes.join(",")}`;
     const act = decision === "merge" || decision === "mark_ready";
@@ -834,15 +844,17 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   // Oversight: a human may have to say yes before anything below changes GitHub (mark ready and merge are
   // one request, bound to this head sha). `wait` does nothing this tick; `denied` labels the PR and this
   // sha is never retried; `expired` drops the action (on_timeout skip) or asks again (ask_again).
+  // The owner's approval on the PR answers a restricted_change (it is the approval); the hard floor still asks.
+  const category = verifiedActive && ownerApproved && change.category === "restricted_change" ? null : change.category;
   const ask = await d.gate({
     action: "merge",
-    category: change.category,
+    category,
     repo,
     repoCfg,
     config: d.config,
     ref: `pr#${number}@${sha}`,
     summary: `Merge pull request #${number} "${cleanText(pr.title, 80)}" at ${sha.slice(0, 10)} into ${repoCfg.default_branch} (${repoCfg.release.merge_method}). It passed every release policy gate (${policy}).`,
-    risk: `${risk.risk}${change.category ? `; category ${change.category}: ${change.reasons.join("; ")}` : ""}`,
+    risk: `${risk.risk}${change.category ? `; category ${change.category}: ${change.reasons.join("; ")}` : ""}${category !== change.category ? "; approved by the owner on the PR" : ""}`,
     details: { links: [pr.html_url].filter(Boolean) },
     deps: d.oversightDeps,
   });
@@ -905,7 +917,8 @@ async function releasePr(repo, repoCfg, number, d, { breaker, mergedThisTick, me
   try {
     const f = verifiedActive ? verdict.forgiven : null;
     const forgivenLine = f && f.unverifiable + f.build_settled > 0 ? `\nForgiven Major findings: ${f.unverifiable + f.build_settled} (unverifiable: ${f.unverifiable}, build_settled: ${f.build_settled}), against the verification record for this head.` : "";
-    await d.github.commentIssue(repo, number, `${NOTE_MARKER}\nMerged by the release policy ${policy} at head ${sha.slice(0, 10)}. Post-merge checks follow.${forgivenLine}`, d.ghDeps);
+    const ownerLine = verifiedActive && ownerApproved ? "\nThe owner approved this pull request (an owner decision comment), which accepts its risk class, restricted area and review findings; the verification record, CI and the other gates still applied." : "";
+    await d.github.commentIssue(repo, number, `${NOTE_MARKER}\nMerged by the release policy ${policy} at head ${sha.slice(0, 10)}. Post-merge checks follow.${forgivenLine}${ownerLine}`, d.ghDeps);
   } catch {
     /* the merge already happened; the ledger has it */
   }
