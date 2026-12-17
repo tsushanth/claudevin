@@ -17,6 +17,7 @@ import {
 } from "./release.mjs";
 import { PR_BODY_MARKER, TESTS_PASS_MARKER, REVIEW_MARKER } from "./policy.mjs";
 import { fakeIssuesGh } from "./oversight-testkit.mjs";
+import { clearBillingCache } from "../lib/billing-checks.mjs";
 
 const SHA = "a".repeat(40);
 const MERGE_SHA = "b".repeat(40);
@@ -64,6 +65,9 @@ function world(over = {}) {
     files: over.files || [{ filename: "docs/guide.md", additions: 4, deletions: 1, status: "modified" }],
     reviews: over.reviews || [{ body: reviewBody(SHA), commit_id: SHA, user: { login: "octo" }, state: "COMMENTED", submitted_at: "2026-12-07T09:30:00Z" }],
     checkRuns: over.checkRuns || [{ name: "ci", status: "completed", conclusion: "success" }],
+    statuses: over.statuses || [],
+    annotations: over.annotations || {},
+    jobs: over.jobs || {},
     comments: over.comments || [],
     mergeResult: over.mergeResult || { sha: MERGE_SHA, merged: true, message: "ok" },
     commits: over.commits || [],
@@ -81,7 +85,9 @@ function world(over = {}) {
     [/^api -X GET repos\/octo\/app\/pulls\/7\/files/, () => w.files],
     [/^api -X GET repos\/octo\/app\/pulls\/7\/reviews/, () => w.reviews],
     [/^api -X GET repos\/octo\/app\/commits\/[0-9a-f]+\/check-runs/, () => ({ total_count: w.checkRuns.length, check_runs: w.checkRuns })],
-    [/^api -X GET repos\/octo\/app\/commits\/[0-9a-f]+\/status/, () => ({ state: "success", statuses: [] })],
+    [/^api -X GET repos\/octo\/app\/commits\/[0-9a-f]+\/status/, () => ({ state: "success", statuses: w.statuses })],
+    [/^api -X GET repos\/octo\/app\/check-runs\/\d+\/annotations/, (args) => w.annotations[args.join(" ").match(/check-runs\/(\d+)/)[1]] || []],
+    [/^api -X GET repos\/octo\/app\/actions\/jobs\/\d+$/, (args) => w.jobs[args.join(" ").match(/jobs\/(\d+)/)[1]] || { code: 1, stderr: "HTTP 404" }],
     [/^api -X GET repos\/octo\/app\/issues\/7\/comments/, () => w.comments],
     [/^api -X POST repos\/octo\/app\/issues\/7\/comments/, (args, o) => {
       const body = JSON.parse(o.input).body;
@@ -863,3 +869,31 @@ test("oversight deploy: a denied deploy is dropped; a store release is its own a
     s.st.cleanup();
   }
 });
+
+// GitHub Actions jobs that never ran because of billing stand in for the local-ci status (lib/billing-checks.mjs)
+const BILLING_MSG = "The job was not started because recent account payments have failed or your spending limit needs to be increased.";
+const billingOver = (statuses) => ({
+  checkRuns: [{ id: 501, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, output: { annotations_count: 1 } }],
+  annotations: { 501: [{ annotation_level: "failure", path: ".github", message: BILLING_MSG }] },
+  jobs: { 501: { id: 501, steps: [] } },
+  statuses,
+});
+for (const [name, statuses, expect] of [
+  ["no local-ci status: stays a failure", [], { action: "blocked", code: "checks_failing" }],
+  ["local-ci pending: waits", [{ context: "local-ci", state: "pending" }], { action: "blocked", code: "checks_pending" }],
+  ["local-ci failure: blocked", [{ context: "local-ci", state: "failure" }], { action: "blocked", code: "checks_failing" }],
+  ["local-ci success: the billing failure no longer blocks the merge", [{ context: "local-ci", state: "success" }], { action: "merged" }],
+]) {
+  test(`billing-blocked Actions job, ${name}`, async () => {
+    clearBillingCache();
+    const s = setup(billingOver(statuses));
+    try {
+      const r = await releaseTick(s.deps);
+      assert.equal(r.actions[0].action, expect.action, JSON.stringify(r.actions[0]));
+      if (expect.code) assert.ok(r.actions[0].codes.includes(expect.code), JSON.stringify(r.actions[0].codes));
+      assert.equal(s.w.merges.length, expect.action === "merged" ? 1 : 0);
+    } finally {
+      s.st.cleanup();
+    }
+  });
+}

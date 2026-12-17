@@ -6,6 +6,7 @@ import { checkPaths } from "../lib/guard.mjs";
 import { restrictedAreas } from "./scouts/ideas.mjs";
 import { TESTED_DEFAULTS, testedRungProblems, verifiedRungProblems } from "../lib/config.mjs";
 import { extractBlockingFindings, isUnverifiableFinding } from "../router/autofix.mjs";
+import { LOCAL_CI_CONTEXT } from "../lib/billing-checks.mjs";
 
 /** Identifier written into notes and ledger events so a decision can be traced to a policy version. */
 export const POLICY_ID = "auto_merge_low_risk/v1";
@@ -681,7 +682,17 @@ export function hasChangesRequested(reviews) {
  */
 export function normalizeChecks({ check_runs = [], statuses = [] } = {}) {
   const out = [];
+  // A GitHub Actions job that never ran because of billing (flagged by lib/billing-checks.mjs) takes the state of the
+  // `local-ci` commit status on the same sha: success drops it, pending/failure carry over, none leaves it a failure.
+  // Those entries carry `billing: true` so the fix loop and tag keeper do not treat them as work.
+  const local = statuses.find((s) => s && s.context === LOCAL_CI_CONTEXT);
+  const localState = !local ? null : local.state === "success" ? "success" : local.state === "pending" ? "pending" : "failure";
   for (const c of check_runs) {
+    if (c && c.billing_blocked === true) {
+      if (localState === "success") continue;
+      out.push({ name: String(c.name || "check"), state: localState === "pending" ? "pending" : "failure", billing: true });
+      continue;
+    }
     let state;
     if (c.status !== "completed") state = "pending";
     else if (c.conclusion === "success") state = "success";

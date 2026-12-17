@@ -8,6 +8,7 @@ import * as queue from "../lib/queue.mjs";
 import * as ledger from "../lib/ledger.mjs";
 import { renderReview } from "../knowledge/reviewer.mjs";
 import { pollOnce, autofixBackfill, REVIEW_MARKER, loadState } from "./poll.mjs";
+import { clearBillingCache } from "../lib/billing-checks.mjs";
 
 const REPO = "acme/widgets";
 const NOW = new Date("2026-12-12T10:00:00Z");
@@ -16,6 +17,7 @@ const CHECKS = { paths: { ok: true, violations: [] }, secrets: { ok: true, kinds
 let st;
 beforeEach(() => {
   st = useTempState();
+  clearBillingCache();
 });
 afterEach(() => st.cleanup());
 
@@ -36,7 +38,7 @@ function mkConfig({ autofix, device_verify, reviewer = true } = {}) {
 const ON = { enabled: true };
 
 function world() {
-  const w = { pulls: [], reviews: {}, checkRuns: {}, statuses: {}, mergeable: {}, baseSha: "base1", posts: [], calls: [] };
+  const w = { pulls: [], reviews: {}, checkRuns: {}, statuses: {}, annotations: {}, jobs: {}, mergeable: {}, baseSha: "base1", posts: [], calls: [] };
   w.gh = async (args, opts = {}) => {
     w.calls.push(args.join(" "));
     const raw = args.find((a) => a.startsWith("repos/")) || "";
@@ -58,6 +60,8 @@ function world() {
     if (rest === "/git/ref/heads/main") return ok({ object: { sha: w.baseSha } });
     if ((m = rest.match(/^\/commits\/([^/]+)\/check-runs$/))) return ok({ check_runs: w.checkRuns[m[1]] || [] });
     if ((m = rest.match(/^\/commits\/([^/]+)\/status$/))) return ok({ statuses: w.statuses[m[1]] || [] });
+    if ((m = rest.match(/^\/check-runs\/(\d+)\/annotations$/))) return ok(w.annotations[m[1]] || []);
+    if ((m = rest.match(/^\/actions\/jobs\/(\d+)$/)) && w.jobs[m[1]]) return ok(w.jobs[m[1]]);
     return { code: 1, stdout: "", stderr: `fake gh: no route ${args.join(" ")}` };
   };
   return w;
@@ -487,4 +491,55 @@ test("backfill: a PR with a fix already queued, or no review for its head yet, i
   assert.equal(res.totals.enqueued, 0);
   assert.equal(rowFor(res, 5)[0].reason, "fix_already_queued_or_running");
   assert.equal(rowFor(res, 6)[0].reason, "no_review_for_current_head");
+});
+
+// GitHub Actions jobs that never ran because of billing (lib/billing-checks.mjs, owner decision 2026-12-17)
+const BILLING = "The job was not started because recent account payments have failed or your spending limit needs to be increased.";
+function billingRun(w, id, name = "test") {
+  w.annotations[id] = [{ annotation_level: "failure", path: ".github", message: BILLING }];
+  w.jobs[id] = { id, steps: [] };
+  return { id, name, status: "completed", conclusion: "failure", app: { slug: "github-actions" }, output: { annotations_count: 1 } };
+}
+test("billing-only failure: no fix task, with or without a local-ci result pending", async () => {
+  const w = world();
+  addPr(w, { sha: "sha1" });
+  addReview(w, 5, "sha1", []);
+  const cfg = mkConfig({ autofix: ON });
+  w.checkRuns.sha1 = [billingRun(w, 9001)];
+  await poll(w, cfg);
+  assert.equal(tasks().length, 0, "a job that never ran is not a code problem");
+  w.statuses.sha1 = [{ context: "local-ci", state: "pending" }];
+  await poll(w, cfg);
+  assert.equal(tasks().length, 0);
+});
+test("billing failure next to a real failure: the fix task names only the real one", async () => {
+  const w = world();
+  addPr(w, { sha: "sha1" });
+  addReview(w, 5, "sha1", []);
+  w.checkRuns.sha1 = [billingRun(w, 9002, "build"), { id: 9003, name: "lint", status: "completed", conclusion: "failure", app: { slug: "other-ci" } }];
+  await poll(w, mkConfig({ autofix: ON }));
+  const [t] = tasks();
+  assert.match(t.spec.body, /\[failing check\] lint/);
+  assert.doesNotMatch(t.spec.body, /\[failing check\] build/);
+});
+test("local-ci failure on the same sha is a real failure: a fix task names local-ci", async () => {
+  const w = world();
+  addPr(w, { sha: "sha1" });
+  addReview(w, 5, "sha1", []);
+  w.checkRuns.sha1 = [billingRun(w, 9004)];
+  w.statuses.sha1 = [{ context: "local-ci", state: "failure" }];
+  await poll(w, mkConfig({ autofix: ON }));
+  const [t] = tasks();
+  assert.match(t.spec.body, /\[failing check\] local-ci/);
+  assert.doesNotMatch(t.spec.body, /\[failing check\] test\b/);
+});
+test("a job that failed after running steps is still a real failure even with the billing text", async () => {
+  const w = world();
+  addPr(w, { sha: "sha1" });
+  addReview(w, 5, "sha1", []);
+  const r = billingRun(w, 9005);
+  w.jobs[9005] = { id: 9005, steps: [{ name: "npm test", conclusion: "failure" }] };
+  w.checkRuns.sha1 = [r];
+  await poll(w, mkConfig({ autofix: ON }));
+  assert.equal(tasks().length, 1);
 });

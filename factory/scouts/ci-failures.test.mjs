@@ -80,3 +80,26 @@ test("log fetch failure still yields a finding", async () => {
   assert.equal(out.length, 1);
   assert.ok(out[0].body.includes("no details available"));
 });
+
+test("a run whose failed jobs never started because of billing is not a finding; one that ran steps still is", async () => {
+  const { clearBillingCache } = await import("../../lib/billing-checks.mjs");
+  clearBillingCache();
+  const billing = [{ message: "The job was not started because recent account payments have failed or your spending limit needs to be increased." }];
+  const g = fakeGh([
+    [`repos/${REPO}/actions/runs?`, { workflow_runs: [run({})] }],
+    [`actions/runs/1/jobs`, { jobs: [{ id: 78, name: "test", conclusion: "failure", steps: [] }] }],
+    [`check-runs/78/annotations`, billing],
+    [`actions/jobs/78`, { id: 78, steps: [] }],
+    [`check-runs?`, { check_runs: [] }],
+  ]);
+  assert.deepEqual(await scan({ repo: REPO, repoCfg: {}, deps: { gh: g } }), []);
+  clearBillingCache();
+  const ran = fakeGh([
+    [`repos/${REPO}/actions/runs?`, { workflow_runs: [run({})] }],
+    [`actions/runs/1/jobs`, { jobs: [{ id: 79, name: "test", conclusion: "failure", steps: [{ name: "npm test", conclusion: "failure" }] }] }],
+    [`check-runs/79/annotations`, billing],
+    [`actions/jobs/79`, { id: 79, steps: [{ name: "npm test" }] }],
+    [`check-runs?`, { check_runs: [] }],
+  ]);
+  assert.equal((await scan({ repo: REPO, repoCfg: {}, deps: { gh: ran } })).length, 1);
+});

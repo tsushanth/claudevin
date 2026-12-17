@@ -12,6 +12,7 @@
 // and the merge call carries that sha, so GitHub itself refuses if the head moved.
 //
 // This module never edits config/repos.json and never pushes to the default branch.
+import { markBillingBlocked, ghGetter } from "../lib/billing-checks.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { run as realRun } from "../lib/exec.mjs";
@@ -302,6 +303,7 @@ async function fetchChecks(repo, sha, d) {
   const pull = (x) => (Array.isArray(x) ? x : x ? [x] : []);
   const runs = pull(await d.github.ghJson(["api", "-X", "GET", `repos/${repo}/commits/${sha}/check-runs?per_page=100`, "--paginate"], gh)).flatMap((o) => o?.check_runs || []);
   const status = pull(await d.github.ghJson(["api", "-X", "GET", `repos/${repo}/commits/${sha}/status?per_page=100`, "--paginate"], gh));
+  await markBillingBlocked(repo, runs, ghGetter(d.github.ghJson, gh));
   const seen = new Set();
   const statuses = [];
   for (const o of status) {
