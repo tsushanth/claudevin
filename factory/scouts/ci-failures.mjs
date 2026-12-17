@@ -2,6 +2,7 @@
 // Latest completed workflow run per workflow, plus check runs from non-Actions apps.
 import { ghJson } from "../../lib/github.mjs";
 import { fence, hashKey, safeTitle, body } from "./common.mjs";
+import { isBillingBlocked } from "../../lib/billing-checks.mjs";
 
 export const name = "ci-failures";
 
@@ -36,6 +37,26 @@ async function failureDetail(repo, runId, deps) {
 }
 
 /**
+ * A run whose failed jobs all never started because of the account's billing (lib/billing-checks.mjs): nothing for a
+ * code change to fix. Any read error -> false (the run is reported as before).
+ */
+async function billingOnlyRun(repo, runId, deps) {
+  try {
+    const jobs = await ghJson(["api", "-X", "GET", `repos/${repo}/actions/runs/${runId}/jobs?per_page=50`], deps);
+    const failed = ((jobs && jobs.jobs) || []).filter((j) => j.conclusion === "failure");
+    if (!failed.length) return false;
+    const get = (p) => ghJson(["api", "-X", "GET", p], deps);
+    for (const j of failed) {
+      const run = { id: j.id, status: "completed", conclusion: "failure", app: { slug: "github-actions" }, output: {} };
+      if (!(await isBillingBlocked(repo, run, get))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * @param {{repo:string, repoCfg:object, deps:object}} args
  */
 export async function scan({ repo, repoCfg, deps }) {
@@ -54,6 +75,7 @@ export async function scan({ repo, repoCfg, deps }) {
     if (seen.has(wf)) continue; // newest first: only the latest run per workflow counts
     seen.add(wf);
     if (r.conclusion !== "failure") continue;
+    if (await billingOnlyRun(repo, r.id, deps)) continue; // never ran (billing): not a CI failure to fix
     const wfName = r.name || r.path || "workflow";
     const detail = await failureDetail(repo, r.id, deps);
     findings.push({

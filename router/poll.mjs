@@ -12,6 +12,7 @@ import { playbookFromLabels } from "../knowledge/playbooks.mjs";
 import { isLightKind } from "../lib/ledger.mjs";
 import { scanForSecrets } from "../lib/guard.mjs";
 import { extractBlockingFindings, isUnverifiableFinding, buildAutofixSpec, buildConflictSpec, buildTestFailureSpec } from "./autofix.mjs";
+import { markBillingBlocked } from "../lib/billing-checks.mjs";
 import { normalizeChecks, parseReviewBody, parseTestsMarker, pickVerification, failedVerificationReport, classifyRisk, classifyChange, pickHarnessReview, unforgivenFindings } from "../factory/policy.mjs";
 import { pickOwnerDecision, capWithGrant } from "../lib/owner-decision.mjs";
 import { derivePrState, stateTagsOn, tagFor, TAG_STYLE, OWNER_LABELS, capTagsOn, capTagFor, CAP_STYLE, TEST_STATES, closedTagPlan } from "../lib/pr-state.mjs";
@@ -414,6 +415,7 @@ async function fetchChecks(ctx, repo, sha) {
   const flat = (x) => (Array.isArray(x) ? x : x ? [x] : []);
   const runs = flat(await ctx.api(`repos/${repo}/commits/${sha}/check-runs?per_page=100`)).flatMap((o) => o?.check_runs || []);
   const status = flat(await ctx.api(`repos/${repo}/commits/${sha}/status?per_page=100`));
+  await markBillingBlocked(repo, runs, (p) => ctx.api(p));
   const seen = new Set();
   const statuses = [];
   for (const o of status) {
@@ -651,7 +653,8 @@ async function pollReviewAutofix(ctx, repo, rc, rs, result, prefixes, opts = {})
         note(n, "skipped", "checks_unreadable");
         continue;
       }
-      failingChecks = checks.filter((c) => c.state === "failure").map((c) => c.name);
+      // A job that never ran because of billing is not something a code change can fix (lib/billing-checks.mjs).
+      failingChecks = checks.filter((c) => c.state === "failure" && !c.billing).map((c) => c.name);
       pendingChecks = checks.some((c) => c.state === "pending");
       // The worker's own "tests failing" statement lives in the PR body, which a follow-up push does not rewrite.
       // It is only trusted before the first fix attempt; after that only live CI results on the head count.
@@ -777,7 +780,7 @@ async function pollPrTags(ctx, repo, rc, rs, result, prefixes) {
               checks = null;
             }
             if (checks === null) unreadable = "checks_unreadable";
-            else facts.checksFailing = checks.some((c) => c.state === "failure");
+            else facts.checksFailing = checks.some((c) => c.state === "failure" && !c.billing);
           }
           if (!unreadable) {
             const comments = await github.listIssueComments(repo, n, ghDeps);

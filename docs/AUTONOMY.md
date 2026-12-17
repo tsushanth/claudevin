@@ -72,6 +72,20 @@ after `<!-- claudevin:pr -->` and before the first `## ` heading:
 (for example inside the model's summary) is ignored. Until the worker writes it, repos with no CI never
 auto-merge, which is the safe failure.
 
+### Actions jobs that never ran (billing) and `local-ci`
+
+Owner decision 2026-12-17. While the account's GitHub Actions billing is broken, every workflow job "fails" without
+running: the check run's conclusion is `failure`, its one annotation says "The job was not started because recent
+account payments have failed or your spending limit needs to be increased", and its job has no steps. A local runner on
+the mini runs the same steps and reports a commit status with context exactly `local-ci`.
+
+`lib/billing-checks.mjs` flags such a check run only when both hold (the billing annotation AND zero steps); any read
+error leaves it a plain failure. In every check gate above and below (and in the deploy notes' "CI passed"), a flagged
+run takes the state of the newest `local-ci` status on the same sha: `success` removes it, `pending` makes it pending,
+`failure`/`error` make it a failure, and with no `local-ci` status it stays a failure. Every other check run is read as
+before. The review auto-fix loop, the tag keeper and the `ci-failures` scout never treat a billing-only failure as
+something to fix; a `local-ci` failure is a real failure and is.
+
 ## The tested rung (`auto_merge_tested`)
 
 Why it exists: in the first dry runs nearly every PR was medium risk (it touches source, not just tests and docs), so the
